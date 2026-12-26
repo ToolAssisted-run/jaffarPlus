@@ -870,7 +870,7 @@ jobs:
       run: |
             sudo apt-get update
             sudo apt-get install -y doxygen graphviz
-            python3 -m pip install --user --break-system-packages 'mkdocs-material==9.7.6'
+            python3 -m pip install --user --break-system-packages --upgrade 'mkdocs-material==9.7.6' 'Pygments>=2.20'
     - name: Building manual + API reference
       run: |
             python3 -m mkdocs build --strict --site-dir site

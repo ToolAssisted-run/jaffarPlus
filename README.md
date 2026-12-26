@@ -13,6 +13,32 @@ the best input sequence it can — for a TAS, usually the fastest route to a win
 *reward-guided breadth-first search*: it explores by increasing solution length, so the first
 solution it finds is a shortest one, while always expanding the most promising states first.
 
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="380">
+      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-pop.webp" width="360" alt="JaffarPlus solving Prince of Persia on DOS (QuickerSDLPoP)" /><br />
+      <sub><b>Prince of Persia</b> · DOS (QuickerSDLPoP)</sub>
+    </td>
+    <td align="center" width="380">
+      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-smb.webp" width="360" alt="JaffarPlus searching Super Mario Bros. on NES (QuickerNES)" /><br />
+      <sub><b>Super Mario Bros.</b> · NES (QuickerNES)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="380">
+      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-sonic.webp" width="360" alt="JaffarPlus searching Sonic the Hedgehog on Sega Genesis (QuickerGPGX)" /><br />
+      <sub><b>Sonic the Hedgehog</b> · Sega Genesis (QuickerGPGX)</sub>
+    </td>
+    <td align="center" width="380">
+      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-offroad.webp" width="360" alt="JaffarPlus searching Super Off Road on SNES (QuickerSnes9x)" /><br />
+      <sub><b>Super Off Road</b> · SNES (QuickerSnes9x)</sub>
+    </td>
+  </tr>
+</table>
+<sub><b>Main line</b> (full color) is preserved as JaffarPlus advances, while competing branches (<b>cyan ghosts</b>) are kept in the frontier or <b>pruned</b> (<b>red &#10005;</b>).</sub>
+</div>
+
 ## Highlights
 
 * **Fast and parallel** — built for many-core CPUs, with NUMA-aware memory and hash-based

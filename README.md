@@ -27,8 +27,8 @@ solution it finds is a shortest one, while always expanding the most promising s
   </tr>
   <tr>
     <td align="center" width="380">
-      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-sonic.webp" width="360" alt="JaffarPlus searching Sonic the Hedgehog on Sega Genesis (QuickerGPGX)" /><br />
-      <sub><b>Sonic the Hedgehog</b> · Sega Genesis (QuickerGPGX)</sub>
+      <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-anotherworld.webp" width="360" alt="JaffarPlus searching Another World on Sega Genesis (QuickerGPGX)" /><br />
+      <sub><b>Another World</b> · Sega Genesis (QuickerGPGX)</sub>
     </td>
     <td align="center" width="380">
       <img src="https://raw.githubusercontent.com/ToolAssisted-run/.github/main/showcase/jaffarplus-offroad.webp" width="360" alt="JaffarPlus searching Super Off Road on SNES (QuickerSnes9x)" /><br />

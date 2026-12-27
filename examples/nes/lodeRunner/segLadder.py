@@ -25,7 +25,7 @@ def runK(K, REF, refName, tol, dbMb=int(__import__("os").environ.get("SEGDB","40
     cfg["Driver Configuration"]["Max Steps"] = (bridgeTo - K + 8) if bridgeTo > K else (len(REF) - K + 40)
     open(cfgP,"w").write(json.dumps(cfg, indent=1)+"\n")
     log = f"{HERE}/stage01.{tag}.log"
-    for lnk in ("/tmp/jaffar.log", "/tmp/claude.log"):
+    for lnk in ("/tmp/jaffar.log",):
         try:
             if os.path.islink(lnk) or os.path.exists(lnk): os.remove(lnk)
             os.symlink(log, lnk)

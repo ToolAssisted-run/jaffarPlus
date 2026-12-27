@@ -7,7 +7,7 @@ cd ~/jaffarPlus-pop2/examples/sdlpop2/1400 || exit 1
 J=../../../build/jaffar; L=~/pop2l3; OUT=farm_$H0.txt
 cp init_r4.sol cur_$H0.sol; : > $OUT; total=0
 run() {   # run TAG: one search, the progress links kept on it
-  ln -sfn $L/l14$1.log /tmp/claude.log; ln -sfn /tmp/jaffar.pop2l14.$1.best.sol /tmp/claude.best.sol; ln -sfn $PWD/$1.jaffar /tmp/claude.jaffar
+  ln -sfn $L/l14$1.log /tmp/jaffar.log; ln -sfn /tmp/jaffar.pop2l14.$1.best.sol /tmp/jaffar.best.sol; ln -sfn $PWD/$1.jaffar /tmp/jaffar.jaffar
   env OMP_NUM_THREADS=256 $J $1.jaffar > $L/l14$1.log 2>&1
   grep -a "Exit Reason" $L/l14$1.log | tail -1 | sed 's/.*Exit Reason: //'
 }

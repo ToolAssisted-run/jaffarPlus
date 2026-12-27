@@ -83,7 +83,7 @@ def main():
     ap.add_argument('--window', type=int, default=140, help='pre-clear frames eligible for wiggles')
     ap.add_argument('--inserts', type=int, default=20)
     ap.add_argument('--top', type=int, default=6)
-    ap.add_argument('--outDir', default='/tmp/claude-1000/-home-jaffar-jaffarPlus/71b2dfef-217f-4977-bbb0-00b9c33fe7c9/scratchpad/reseed')
+    ap.add_argument('--outDir', default='/tmp/jaffar-bomberman/reseed')
     args = ap.parse_args()
     cwd = os.path.dirname(os.path.abspath(__file__))
     os.makedirs(args.outDir, exist_ok=True)

@@ -38,7 +38,7 @@ for dbMb in (5000, 10000, 300000):
     cfg["Driver Configuration"]["Reference Reward Floor"]["Tolerance"] = 1000.0
     cfg["Driver Configuration"]["Max Steps"] = len(REF) + 40
     open(cfgP, "w").write(json.dumps(cfg, indent=1) + "\n")
-    for lnk in ("/tmp/jaffar.log", "/tmp/claude.log"):
+    for lnk in ("/tmp/jaffar.log",):
         try:
             if os.path.islink(lnk) or os.path.exists(lnk): os.remove(lnk)
             os.symlink(log, lnk)

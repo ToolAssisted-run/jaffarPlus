@@ -24,6 +24,6 @@ grep -o -E '"Music On At Start": *[a-z]+|"Max Step Count": *[0-9]+|"Initial Sequ
 nohup ../run_level.sh ${NN}00 $SCRIPT $TAG $DB > /dev/null 2>&1 &
 sleep ${WAIT:-75}
 L=$HOME/pop2run/$TAG.log
-ls -la /tmp/claude.log /tmp/claude.best.sol /tmp/claude.jaffar | sed -E "s/.* (\/tmp\/claude)/\1/"
+ls -la /tmp/jaffar.log /tmp/jaffar.best.sol /tmp/jaffar.jaffar | sed -E "s/.* (\/tmp\/jaffar)/\1/"
 grep -a "Current Step #" $L | tail -1
 grep -a -E "\[Prince\]|Rule Status|Level:" $L | tail -3

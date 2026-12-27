@@ -14,7 +14,7 @@ import json,sys
 c=json.load(open(sys.argv[1])); c['Driver Configuration']['Max Steps']=int(sys.argv[2]); json.dump(c,open(sys.argv[1],'w'),indent=1)
 PY
   LOG=stage01.p${P}.log
-  ln -sf "$PWD/$LOG" /tmp/jaffar.log; ln -sf "$PWD/$LOG" /tmp/claude.log; ln -sf "$PWD/$CFG" /tmp/claude.jaffar; ln -sf /tmp/jaffar.p${P}.best.sol /tmp/claude.best.sol
+  ln -sf "$PWD/$LOG" /tmp/jaffar.log; ln -sf "$PWD/$CFG" /tmp/jaffar.jaffar; ln -sf /tmp/jaffar.p${P}.best.sol /tmp/jaffar.best.sol
   nice /home/jaffar/jaffarPlus/build/jaffar "$CFG" > "$LOG" 2>&1
   W=$(sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' "$LOG" | grep -aoE "Step [0-9]+ - Exit Reason: Solution found" | grep -oE "[0-9]+" | tail -1)
   if [ -n "$W" ]; then

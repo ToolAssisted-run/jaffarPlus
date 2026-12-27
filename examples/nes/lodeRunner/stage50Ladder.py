@@ -63,7 +63,7 @@ def runK(K, bridgeTo, dbMb):
     gc["Trace File"] = os.path.basename(traceP)
     open(cfgP, "w").write(json.dumps(cfg, indent=1) + "\n")
     log = f"{HERE}/stage50.{tag}.{dbMb}.log"
-    for lnk in ("/tmp/jaffar.log", "/tmp/claude.log"):
+    for lnk in ("/tmp/jaffar.log",):
         try:
             if os.path.islink(lnk) or os.path.exists(lnk): os.remove(lnk)
             os.symlink(log, lnk)

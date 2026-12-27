@@ -175,4 +175,4 @@ Author
   those cores and is therefore a derivative work under that core's GPL — so if you choose to
   distribute such a binary, it must be distributed under the corresponding GPL terms.
 
-- Development note: parts of this software were developed with the assistance of AI tools (Anthropic's Claude / Claude Code).
+- Development note: parts of this software were developed with the assistance of AI tools.

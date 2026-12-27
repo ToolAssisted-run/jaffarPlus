@@ -181,8 +181,8 @@ public:
     // Build queue shard topology: use LLC shards when initialized by initializeNUMA(), else fall back to 1 shard per active NUMA domain.
     _myQueueShard.assign(_threadCount, 0);
     _domainShards.assign(_numaCount, {});
-    const bool hasLlcTopo = (_threadLlcDomain.size() == (size_t)_threadCount && _llcToNumaDomain.size() == (size_t)_llcCount &&
-                             _llcPreferenceMatrix.size() == (size_t)_llcCount && _llcCount > 1);
+    const bool hasLlcTopo =
+        (_threadLlcDomain.size() == (size_t)_threadCount && _llcToNumaDomain.size() == (size_t)_llcCount && _llcPreferenceMatrix.size() == (size_t)_llcCount && _llcCount > 1);
     if (hasLlcTopo)
     {
       _shardCount = _llcCount;
@@ -249,9 +249,9 @@ public:
     {
       const auto& dShards = _domainShards[d];
       if (dShards.empty()) continue;
-      const size_t K    = dShards.size();
-      const size_t N    = _maxStatesPerNuma[d];
-      const size_t step = (N + K - 1) / K;
+      const size_t K      = dShards.size();
+      const size_t N      = _maxStatesPerNuma[d];
+      const size_t step   = (N + K - 1) / K;
       _domainShardStep[d] = std::max<size_t>(step, 1);
       for (size_t k = 0; k < K; k++)
       {
@@ -300,8 +300,7 @@ public:
       {
         _numaSortBuffers[i] = (nextEntry_t*)numa_alloc_onnode(_maxStatesPerNuma[i] * sizeof(nextEntry_t), i);
         _numaSortScratch[i] = (nextEntry_t*)numa_alloc_onnode(_maxStatesPerNuma[i] * sizeof(nextEntry_t), i);
-        if (_numaSortBuffers[i] == nullptr || _numaSortScratch[i] == nullptr)
-          JAFFAR_THROW_RUNTIME("Error trying to allocate the next-state sort buffers for numa domain %d\n", i);
+        if (_numaSortBuffers[i] == nullptr || _numaSortScratch[i] == nullptr) JAFFAR_THROW_RUNTIME("Error trying to allocate the next-state sort buffers for numa domain %d\n", i);
       }
 
     // Getting number of bytes to reserve for each NUMA domain
@@ -818,7 +817,7 @@ public:
         for (size_t d = 0; d < numaCount; d++)
           for (size_t t = 0; t < tCount; t++)
           {
-            const size_t c                        = _threadDomainOffset[t * numaCount + d];
+            const size_t c                         = _threadDomainOffset[t * numaCount + d];
             _threadDomainOffset[t * numaCount + d] = _domainCount[d];
             _domainCount[d] += c;
           }
@@ -983,7 +982,7 @@ public:
       for (size_t d = 0; d < numaCount; d++)
         for (size_t t = 0; t < tCount; t++)
         {
-          const size_t c                        = _threadDomainOffset[t * numaCount + d];
+          const size_t c                         = _threadDomainOffset[t * numaCount + d];
           _threadDomainOffset[t * numaCount + d] = _domainCount[d];
           _domainCount[d] += c;
         }
@@ -1016,8 +1015,8 @@ public:
           uint32_t* const orDiffs = &threadOrDiff[tid * numaCount];
           for (const auto& e : nb.entries)
           {
-            const size_t d                      = e.numaIdx;
-            _numaSortBuffers[d][offsets[d]++]   = e;
+            const size_t d                    = e.numaIdx;
+            _numaSortBuffers[d][offsets[d]++] = e;
             orDiffs[d] |= floatToDescKey(e.reward) ^ refKeys[d];
           }
           nb.entries.clear();
@@ -1086,7 +1085,7 @@ public:
         std::vector<void**> shardBufs(K);
         for (size_t k = 0; k < K; k++) shardBufs[k] = _shardCurrentStateQueues[dShards[k]]->rawData();
 
-JAFFAR_PARALLEL
+        JAFFAR_PARALLEL
         {
           const int    tid         = (int)jaffarCommon::parallel::getThreadId();
           const bool   activeSort  = tid < P;

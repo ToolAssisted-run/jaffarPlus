@@ -560,15 +560,9 @@ private:
           g->_hashStores.push_back(std::move(oldest));
           g->_sizeAtLastStep = 0;
         }
-        else
-        {
-          pushGeneration(g);
-        }
+        else { pushGeneration(g); }
       }
-      else
-      {
-        pushGeneration(g);
-      }
+      else { pushGeneration(g); }
     }
 
     // Increasing age

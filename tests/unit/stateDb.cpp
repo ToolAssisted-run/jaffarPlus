@@ -1,11 +1,36 @@
-#include "runner.hpp"
-#include "stateDb.hpp"
+#include "inputHistory/inputHistory.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <jaffarCommon/concurrent.hpp>
+#include <jaffarCommon/deserializers/base.hpp>
+#include <jaffarCommon/serializers/base.hpp>
 #include <limits>
 #include <vector>
+
+namespace jaffarPlus
+{
+
+// Minimal Runner stub covering only the interface invoked by StateDb (keeps unit-stateDb emulator-independent).
+class Runner
+{
+public:
+  InputHistory* getInputHistory() const { return nullptr; }
+  size_t        getHotStateSize() const { return 0; }
+  size_t        getHistorySize() const { return 0; }
+  size_t        getStateSize() const { return 0; }
+  void          serializeState(jaffarCommon::serializer::Base&) const {}
+  void          serializeHotState(jaffarCommon::serializer::Base&) const {}
+  void          serializeHistory(jaffarCommon::serializer::Base&) const {}
+  void          deserializeState(jaffarCommon::deserializer::Base&) {}
+  void          deserializeHotState(jaffarCommon::deserializer::Base&, const bool = true) {}
+  void          deserializeHotStateForAdvance(jaffarCommon::deserializer::Base&, const bool = true) {}
+  void          deserializeHistory(jaffarCommon::deserializer::Base&) {}
+};
+
+} // namespace jaffarPlus
+
+#include "stateDb.hpp"
 
 using namespace jaffarPlus;
 

@@ -1628,9 +1628,9 @@ private:
   std::vector<std::vector<uint8_t>>       _refStates;                       ///< Per-depth serialized reference states for EXACT pin verification (empty = hash-only pinning).
   std::atomic<size_t>                     _refPinSeenPreDedup{0};           ///< Reference-depth matches seen (diagnostic).
   std::unique_ptr<std::atomic<uint8_t>[]> _refPinnedAtDepth;                ///< Per reference depth: claimed(1)/unclaimed(0), so exactly one copy is pinned.
-  bool _hashStepToleranceActive           = false; ///< Whether the runners use a Hash Step Tolerance (the hash then depends on the depth).
-  bool _runRuleActionsOnReload            = true;  ///< Whether reloading a stored state re-runs its rules' actions (Game::ruleActionsNeededOnReload).
-  bool _runRuleActionsOnReloadForAdvance  = true;  ///< Whether reloading a base state before advancing a sibling input re-runs rule actions.
+  bool                                    _hashStepToleranceActive = false; ///< Whether the runners use a Hash Step Tolerance (the hash then depends on the depth).
+  bool                                    _runRuleActionsOnReload  = true;  ///< Whether reloading a stored state re-runs its rules' actions (Game::ruleActionsNeededOnReload).
+  bool                                    _runRuleActionsOnReloadForAdvance = true; ///< Whether reloading a base state before advancing a sibling input re-runs rule actions.
   bool _reloadBeforeFirstInput = true; ///< Whether a base state is reloaded before its first input too (not when Game::inputQueriesPreserveState).
 
 public:

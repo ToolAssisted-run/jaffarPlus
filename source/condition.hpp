@@ -52,18 +52,30 @@ struct FastCondition
   template <typename T>
   static constexpr uint8_t tagFor() noexcept
   {
-    if constexpr (std::is_same_v<T, uint8_t>) return fc_u8;
-    else if constexpr (std::is_same_v<T, uint16_t>) return fc_u16;
-    else if constexpr (std::is_same_v<T, uint32_t>) return fc_u32;
-    else if constexpr (std::is_same_v<T, uint64_t>) return fc_u64;
-    else if constexpr (std::is_same_v<T, int8_t>) return fc_i8;
-    else if constexpr (std::is_same_v<T, int16_t>) return fc_i16;
-    else if constexpr (std::is_same_v<T, int32_t>) return fc_i32;
-    else if constexpr (std::is_same_v<T, int64_t>) return fc_i64;
-    else if constexpr (std::is_same_v<T, float>) return fc_f32;
-    else if constexpr (std::is_same_v<T, double>) return fc_f64;
-    else if constexpr (std::is_same_v<T, bool>) return fc_bool;
-    else return fc_none;
+    if constexpr (std::is_same_v<T, uint8_t>)
+      return fc_u8;
+    else if constexpr (std::is_same_v<T, uint16_t>)
+      return fc_u16;
+    else if constexpr (std::is_same_v<T, uint32_t>)
+      return fc_u32;
+    else if constexpr (std::is_same_v<T, uint64_t>)
+      return fc_u64;
+    else if constexpr (std::is_same_v<T, int8_t>)
+      return fc_i8;
+    else if constexpr (std::is_same_v<T, int16_t>)
+      return fc_i16;
+    else if constexpr (std::is_same_v<T, int32_t>)
+      return fc_i32;
+    else if constexpr (std::is_same_v<T, int64_t>)
+      return fc_i64;
+    else if constexpr (std::is_same_v<T, float>)
+      return fc_f32;
+    else if constexpr (std::is_same_v<T, double>)
+      return fc_f64;
+    else if constexpr (std::is_same_v<T, bool>)
+      return fc_bool;
+    else
+      return fc_none;
   }
 
   /**
@@ -314,10 +326,10 @@ public:
     if constexpr (tag == FastCondition::fc_none) return false;
     if (_property1 != nullptr && _property1->getSize() != sizeof(T)) return false;
     if (_property2 != nullptr && _property2->getSize() != sizeof(T)) return false;
-    out.ptr1    = _property1 != nullptr ? _property1->getPointer() : nullptr;
-    out.ptr2    = _property2 != nullptr ? _property2->getPointer() : nullptr;
-    out.imm1    = 0;
-    out.imm2    = 0;
+    out.ptr1 = _property1 != nullptr ? _property1->getPointer() : nullptr;
+    out.ptr2 = _property2 != nullptr ? _property2->getPointer() : nullptr;
+    out.imm1 = 0;
+    out.imm2 = 0;
     std::memcpy(&out.imm1, &_immediate1, sizeof(T));
     std::memcpy(&out.imm2, &_immediate2, sizeof(T));
     out.dt      = tag;

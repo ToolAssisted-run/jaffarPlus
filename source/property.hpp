@@ -179,36 +179,30 @@ public:
     const auto bufferSize = sizeof(T);
     if (size != bufferSize) JAFFAR_THROW_LOGIC("Incompatible datatypes while getting value of property '%s'", getName().c_str());
 
-    // If its little endian, return value as is
-    if (_endianness == endianness_t::little) return *(T*)_pointer;
+    T value;
+    std::memcpy(&value, _pointer, sizeof(T));
+    if (_endianness == endianness_t::little) return value;
 
-    // Converting to big endian value byte by byte
-    T          value;
-    const auto sBuf = (uint8_t*)_pointer;
-    auto       dBuf = (uint8_t*)&value;
-    if (size == 1) { dBuf[0] = sBuf[0]; }
-    if (size == 2)
+    if constexpr (sizeof(T) == 2)
     {
-      dBuf[0] = sBuf[1];
-      dBuf[1] = sBuf[0];
+      uint16_t raw;
+      std::memcpy(&raw, &value, 2);
+      raw = __builtin_bswap16(raw);
+      std::memcpy(&value, &raw, 2);
     }
-    if (size == 4)
+    else if constexpr (sizeof(T) == 4)
     {
-      dBuf[0] = sBuf[3];
-      dBuf[1] = sBuf[2];
-      dBuf[2] = sBuf[1];
-      dBuf[3] = sBuf[0];
+      uint32_t raw;
+      std::memcpy(&raw, &value, 4);
+      raw = __builtin_bswap32(raw);
+      std::memcpy(&value, &raw, 4);
     }
-    if (size == 8)
+    else if constexpr (sizeof(T) == 8)
     {
-      dBuf[0] = sBuf[7];
-      dBuf[1] = sBuf[6];
-      dBuf[2] = sBuf[5];
-      dBuf[3] = sBuf[4];
-      dBuf[4] = sBuf[3];
-      dBuf[5] = sBuf[2];
-      dBuf[6] = sBuf[1];
-      dBuf[7] = sBuf[0];
+      uint64_t raw;
+      std::memcpy(&raw, &value, 8);
+      raw = __builtin_bswap64(raw);
+      std::memcpy(&value, &raw, 8);
     }
     return value;
   }
@@ -221,6 +215,8 @@ public:
   jaffarCommon::hash::hash_t getNameHash() const { return _nameHash; }
   /** @brief Returns the raw pointer to the property's value in memory. */
   void* getPointer() const { return _pointer; }
+  /** @brief Returns the property's byte endianness. */
+  endianness_t getEndianness() const { return _endianness; }
 
 private:
   const std::string                _name;       ///< Identifying name of the property.

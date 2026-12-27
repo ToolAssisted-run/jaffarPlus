@@ -155,3 +155,18 @@ TEST(InputSet, EvaluateWithOneFalseConditionIsFalse)
   s.addCondition(makeBoolCondition(false));
   EXPECT_FALSE(s.evaluate());
 }
+
+TEST(InputSet, FastConditionsAndInputIndexesVecDedup)
+{
+  InputSet s;
+  s.addInput(7);
+  s.addInput(2);
+  s.addInput(7);
+  EXPECT_EQ(s.getInputIndexesVec(), (std::vector<InputSet::inputIndex_t>{7, 2}));
+  uint32_t v = 10;
+  Property p("p", &v, Property::dt_uint32, Property::little);
+  s.addCondition(std::make_unique<_vCondition<uint32_t>>(Condition::op_equal, &p, nullptr, 0, 10));
+  EXPECT_TRUE(s.evaluate());
+  v = 11;
+  EXPECT_FALSE(s.evaluate());
+}

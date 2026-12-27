@@ -47,7 +47,9 @@ public:
   // The rule is achieved only if all conditions are met
   __INLINE__ bool evaluate() const
   {
-    for (const auto& c : _conditions)
+    for (const auto& fc : _fastConditions)
+      if (fc.evaluate() == false) return false;
+    for (const auto& c : _slowConditions)
       if (c->evaluate() == false) return false;
     return true;
   }
@@ -69,7 +71,14 @@ public:
   /** @brief Appends a game-specific action to run for this rule. @param function The action to add. */
   void addAction(const std::function<void()>& function) { _actions.push_back(function); }
   /** @brief Adds a condition that must hold for this rule to be satisfied. @param condition The condition to add. */
-  void addCondition(std::unique_ptr<Condition> condition) { _conditions.push_back(std::move(condition)); }
+  void addCondition(std::unique_ptr<Condition> condition)
+  {
+    FastCondition fc;
+    if (condition->toFastCondition(fc))
+      _fastConditions.push_back(fc);
+    else
+      _slowConditions.push_back(std::move(condition));
+  }
   /** @brief Adds the label of another rule considered satisfied alongside this one. @param satisfyRuleLabel The rule label. */
   void addSatisfyRuleLabel(const label_t satisfyRuleLabel) { _satisfyRuleLabels.insert(satisfyRuleLabel); }
   /** @brief Adds a pointer to another rule considered satisfied alongside this one. @param subRule The rule to add. */
@@ -101,11 +110,11 @@ public:
   const std::vector<std::function<void()>>& getActions() const { return _actions; }
 
 private:
-  /// @brief Conditions that must all hold for the rule to be satisfied.
-  // Conditions are evaluated frequently, so this optimized for performance
-  // Operands are pre-parsed as pointers/immediates and the evaluation function
-  // is a template that is created at compilation time. Evaluated in config order.
-  std::vector<std::unique_ptr<Condition>> _conditions;
+  /// @brief Non-virtual fast conditions evaluated first on every step.
+  std::vector<FastCondition> _fastConditions;
+
+  /// @brief Fallback virtual conditions that could not be lowered to @ref FastCondition.
+  std::vector<std::unique_ptr<Condition>> _slowConditions;
 
   /// @brief Internal index for sequential access.
   const size_t _index;

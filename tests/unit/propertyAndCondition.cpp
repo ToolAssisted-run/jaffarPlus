@@ -292,3 +292,23 @@ TEST(Condition, EvaluatesAgainstPropertyOperands)
   // property-vs-immediate: only operand 1 bound to a property (7 > 5)
   EXPECT_TRUE(_vCondition<uint32_t>(Condition::op_greater, &pa, nullptr, 0, 5).evaluate());
 }
+
+TEST(Condition, FastConditionEquivalenceAndBigEndian)
+{
+  uint16_t valBE      = 0;
+  uint8_t  beBytes[2] = {0x12, 0x34};
+  std::memcpy(&valBE, beBytes, 2);
+  Property              pbe("be", &valBE, Property::dt_uint16, Property::big);
+  _vCondition<uint16_t> vcEq(Condition::op_equal, &pbe, nullptr, 0, 0x1234);
+  _vCondition<uint16_t> vcGt(Condition::op_greater, &pbe, nullptr, 0, 0x1200);
+  FastCondition         fc;
+  ASSERT_TRUE(vcEq.toFastCondition(fc));
+  EXPECT_TRUE(fc.evaluate());
+  ASSERT_TRUE(vcGt.toFastCondition(fc));
+  EXPECT_TRUE(fc.evaluate());
+
+  // Size mismatch must decline FastCondition so virtual path preserves throw behavior
+  Property              bad("bad", &valBE, Property::dt_uint8, Property::little);
+  _vCondition<uint16_t> vcBad(Condition::op_equal, &bad, nullptr, 0, 1);
+  EXPECT_FALSE(vcBad.toFastCondition(fc));
+}

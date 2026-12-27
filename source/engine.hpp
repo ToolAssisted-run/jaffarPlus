@@ -100,8 +100,9 @@ public:
     auto& r = *_runners[0];
 
     // What the game lets the expansion skip (see Game::ruleActionsNeededOnReload and inputQueriesPreserveState)
-    _runRuleActionsOnReload = r.getGame()->ruleActionsNeededOnReload();
-    _reloadBeforeFirstInput = r.getGame()->inputQueriesPreserveState() == false;
+    _runRuleActionsOnReload           = r.getGame()->ruleActionsNeededOnReload();
+    _runRuleActionsOnReloadForAdvance = r.getGame()->ruleActionsNeededOnReloadForAdvance();
+    _reloadBeforeFirstInput           = r.getGame()->inputQueriesPreserveState() == false;
 
     // Mutable copy so unrecognized Engine keys can be flagged after the known ones are consumed
     auto engineConfigRemaining = engineConfig;
@@ -1112,7 +1113,10 @@ private:
     // shared per-NUMA queue is claimed once per batch instead of once per state. With many worker
     // threads per NUMA domain and cheap per-state work, the per-state claim dominates wall time
     // ("Popping Base State"); batching amortizes it away.
-    void* baseStateBatch[BASE_STATE_BATCH_MAX];
+    void*                               baseStateBatch[BASE_STATE_BATCH_MAX];
+    std::vector<InputSet::inputIndex_t> allowedInputs;
+    std::vector<InputSet::inputIndex_t> candidateInputs;
+    std::vector<InputSet::inputIndex_t> uniqueCandidateInputs;
     JAFFAR_PROF_DECL(t);
     size_t batchCount = _stateDb->popStates(baseStateBatch, _baseStateBatch, threadId);
     JAFFAR_PROF_ACC(acc.popBaseStateDb, t);
@@ -1135,19 +1139,21 @@ private:
 
       // Getting allowed inputs
       JAFFAR_PROF_DECL(t1);
-      const auto allowedInputs = r->getAllowedInputs();
+      r->getAllowedInputsInto(allowedInputs);
       JAFFAR_PROF_ACC(acc.getAllowedInputs, t1);
 
       // Getting candidate inputs (those not already covered by the allowed set). Computed here,
       // before the allowed inputs are tried, while the runner still holds the unperturbed base state.
-      JAFFAR_PROF_DECL(t2);
-      auto candidateInputs = r->getCandidateInputs();
-      JAFFAR_PROF_ACC(acc.getCandidateInputs, t2);
+      uniqueCandidateInputs.clear();
+      if (r->hasCandidateInputs())
+      {
+        JAFFAR_PROF_DECL(t2);
+        r->getCandidateInputsInto(candidateInputs);
+        JAFFAR_PROF_ACC(acc.getCandidateInputs, t2);
 
-      // Finding unique candidate inputs
-      std::vector<InputSet::inputIndex_t> uniqueCandidateInputs;
-      for (const auto& input : candidateInputs)
-        if (std::find(allowedInputs.begin(), allowedInputs.end(), input) == allowedInputs.end()) uniqueCandidateInputs.push_back(input);
+        for (const auto& input : candidateInputs)
+          if (std::find(allowedInputs.begin(), allowedInputs.end(), input) == allowedInputs.end()) uniqueCandidateInputs.push_back(input);
+      }
 
       // Discriminating hash of the *base* state (the situation being expanded), used to dedup
       // candidate-input probing across like states. It must be taken from the base state, so it is
@@ -1227,7 +1233,7 @@ private:
     {
       JAFFAR_PROF_DECL(t0);
       r.setSearchStep(_currentStep); // base state's depth = current search step (count is not stored per-state; set before loading)
-      _stateDb->loadStateFromSlot(r, baseStateData, _runRuleActionsOnReload);
+      _stateDb->loadStateFromSlotForAdvance(r, baseStateData, _runRuleActionsOnReloadForAdvance);
       JAFFAR_PROF_ACC(acc.runnerStateLoad, t0);
     }
 
@@ -1663,8 +1669,9 @@ private:
   std::vector<std::vector<uint8_t>>       _refStates;                       ///< Per-depth serialized reference states for EXACT pin verification (empty = hash-only pinning).
   std::atomic<size_t>                     _refPinSeenPreDedup{0};           ///< Reference-depth matches seen (diagnostic).
   std::unique_ptr<std::atomic<uint8_t>[]> _refPinnedAtDepth;                ///< Per reference depth: claimed(1)/unclaimed(0), so exactly one copy is pinned.
-  bool                                    _hashStepToleranceActive = false; ///< Whether the runners use a Hash Step Tolerance (the hash then depends on the depth).
-  bool                                    _runRuleActionsOnReload  = true;  ///< Whether reloading a stored state re-runs its rules' actions (Game::ruleActionsNeededOnReload).
+  bool _hashStepToleranceActive           = false; ///< Whether the runners use a Hash Step Tolerance (the hash then depends on the depth).
+  bool _runRuleActionsOnReload            = true;  ///< Whether reloading a stored state re-runs its rules' actions (Game::ruleActionsNeededOnReload).
+  bool _runRuleActionsOnReloadForAdvance  = true;  ///< Whether reloading a base state before advancing a sibling input re-runs rule actions.
   bool _reloadBeforeFirstInput = true; ///< Whether a base state is reloaded before its first input too (not when Game::inputQueriesPreserveState).
 
 public:

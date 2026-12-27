@@ -9,6 +9,7 @@
 #include "emulator.hpp"
 #include "rule.hpp"
 #include <cmath>
+#include <cstring>
 #include <jaffarCommon/bitwise.hpp>
 #include <jaffarCommon/deserializers/base.hpp>
 #include <jaffarCommon/hash.hpp>
@@ -207,20 +208,14 @@ public:
     // Storage for game-specific data
     serializeStateImpl(serializer);
 
-    // Serializing reward
-    serializer.push(&_reward, sizeof(_reward));
-
-    // Serializing checkpoint level
-    serializer.push(&_checkpointLevel, sizeof(_checkpointLevel));
-
-    // Serializing the previous last rule id that activated a save solution
-    serializer.push(&_saveSolutionCurrentLastRuleIdx, sizeof(_saveSolutionCurrentLastRuleIdx));
-
-    // Serializing the current last rule id that activated a save solution
-    serializer.push(&_saveSolutionCurrentLastRuleId, sizeof(_saveSolutionCurrentLastRuleId));
-
-    // Serializing state type
-    serializer.push(&_stateType, sizeof(_stateType));
+    const SerializedMeta_t meta{
+        .checkpointLevel = _checkpointLevel,
+        .savePrev        = _saveSolutionCurrentLastRuleIdx,
+        .saveCurr        = _saveSolutionCurrentLastRuleId,
+        .reward          = _reward,
+        .stateType       = _stateType,
+    };
+    serializer.pushContiguous(&meta, sizeof(meta));
 
     // Serializing rule states
     serializer.push(_rulesStatus.data(), _rulesStatus.size());
@@ -229,11 +224,7 @@ public:
   /**
    * @brief Restores the full game state previously written by @ref serializeState.
    *
-   * @details Runs the pre-update hook, restores the emulator state (unless bypassed) and
-   * game-specific data via @ref deserializeStateImpl, runs the post-update hook, then pops the
-   * reward, checkpoint level, save-solution rule ids and state type. Finally runs the pre-rule
-   * hook, restores the rule status vector, re-runs game-specific rule actions (unless
-   * @p runRuleActions is false) and runs the post-rule hook.
+   * @details Delegates to @ref deserializeStateInternal with state hooks enabled.
    * @param deserializer The deserializer to pop state from.
    * @param runRuleActions Whether to re-run the satisfied rules' actions. The engine passes false when
    *        the game allows it (see @ref ruleActionsNeededOnReload): it re-runs them in evaluateRules
@@ -241,44 +232,17 @@ public:
    */
   __INLINE__ void deserializeState(jaffarCommon::deserializer::Base& deserializer, const bool runRuleActions = true)
   {
-    // Calling the pre-update hook
-    stateUpdatePreHook();
+    deserializeStateInternal(deserializer, true, runRuleActions);
+  }
 
-    // Storage for the internal emulator state
-    if (_bypassEmulatorState == false) _emulator->deserializeState(deserializer);
-
-    // Storage for game-specific data
-    deserializeStateImpl(deserializer);
-
-    // Calling the post-update hook
-    stateUpdatePostHook();
-
-    // Deserializing reward
-    deserializer.pop(&_reward, sizeof(_reward));
-
-    // Deserializing checkpoint level
-    deserializer.pop(&_checkpointLevel, sizeof(_checkpointLevel));
-
-    // Deserializing the previous last rule id that activated a save solution
-    deserializer.pop(&_saveSolutionCurrentLastRuleIdx, sizeof(_saveSolutionCurrentLastRuleIdx));
-
-    // Deserializing the last rule id that activated a save solution
-    deserializer.pop(&_saveSolutionCurrentLastRuleId, sizeof(_saveSolutionCurrentLastRuleId));
-
-    // Deserializing state type
-    deserializer.pop(&_stateType, sizeof(_stateType));
-
-    // Calling the pre-rule update hook
-    ruleUpdatePreHook();
-
-    // Deserializing rules status
-    deserializer.pop(_rulesStatus.data(), _rulesStatus.size());
-
-    // Running game specific rule actions
-    if (runRuleActions) runGameSpecificRuleActions();
-
-    // Calling the post-rule update hook
-    ruleUpdatePostHook();
+  /**
+   * @brief Restores a base state just before advancing another sibling input (skips redundant state hooks when safe).
+   * @param deserializer The deserializer to pop state from.
+   * @param runRuleActions Whether to re-run the satisfied rules' actions on reload.
+   */
+  __INLINE__ void deserializeStateForAdvance(jaffarCommon::deserializer::Base& deserializer, const bool runRuleActions = true)
+  {
+    deserializeStateInternal(deserializer, stateHooksNeededOnReloadForAdvance(), runRuleActions);
   }
 
   /**
@@ -368,131 +332,92 @@ public:
    */
   __INLINE__ void evaluateRules()
   {
-    // Calling the pre-update hook
     ruleUpdatePreHook();
 
-    // Second, check which unsatisfied rules have been satisfied now
-    for (auto& rule : _rules)
+    // Scan only unsatisfied rules via 64-bit bitset words, re-masking after satisfyRule() chains.
+    const size_t nRules = _rules.size();
+    for (size_t base = 0; base < nRules; base += 64)
     {
-      // Getting rule index
-      const auto ruleIdx = rule->getIndex();
-
-      // Evaluate rule only if it's not yet satisfied
-      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx) == false)
+      const size_t   rem      = std::min<size_t>(64, nRules - base);
+      const uint64_t validMsk = (rem == 64) ? ~0ULL : ((1ULL << rem) - 1ULL);
+      const size_t   byteCnt  = (rem + 7) >> 3;
+      uint64_t       curWord  = 0;
+      std::memcpy(&curWord, &_rulesStatus[base >> 3], byteCnt);
+      uint64_t pending = (~curWord) & validMsk;
+      while (pending != 0)
       {
-        // Checking if conditions are met
-        bool isSatisfied = rule->evaluate();
-
-        // If it's achieved, update its status and run its actions
-        if (isSatisfied) satisfyRule(*rule);
+        const unsigned bit     = (unsigned)__builtin_ctzll(pending);
+        const size_t   ruleIdx = base + bit;
+        pending &= (pending - 1);
+        if (_rules[ruleIdx]->evaluate())
+        {
+          satisfyRule(*_rules[ruleIdx]);
+          std::memcpy(&curWord, &_rulesStatus[base >> 3], byteCnt);
+          pending &= ~curWord;
+        }
       }
     }
 
-    // Running game-specific rule actions
     runGameSpecificRuleActions();
-
-    // Calling the pre-update hook
     ruleUpdatePostHook();
   }
 
   /**
-   * @brief Runs the registered actions of every currently satisfied rule.
+   * @brief Runs the registered actions of every currently satisfied rule with actions.
    */
   __INLINE__ void runGameSpecificRuleActions()
   {
-    // First, checking if the rules have been satisfied
-    for (auto& rule : _rules)
-    {
-      // Getting rule index
-      const auto ruleIdx = rule->getIndex();
-
-      // Run ations only if rule is satisfied
-      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx) == true)
-        for (const auto& action : rule->getActions()) action();
-    }
+    for (const size_t ruleIdx : _actionRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx))
+        for (const auto& action : _rules[ruleIdx]->getActions()) action();
   }
 
   /**
    * @brief Recomputes the state type and checkpoint level from the satisfied rules.
-   *
-   * @details Resets the state type to normal and the checkpoint level to zero, then iterates the
-   * satisfied rules: checkpoint rules increment the checkpoint level and record their tolerance, and
-   * save-solution rules update the current save-solution rule id when their index exceeds the
-   * previous one. The state is a fail if any satisfied rule is a fail rule, otherwise a win if any is
-   * a win rule, whatever their order in the file.
    */
   __INLINE__ void updateGameStateType()
   {
-    // Clearing game state type before we evaluate satisfied rules
-    _stateType = stateType_t::normal;
-
-    // Clearing checkpoint level and tolerance
+    _stateType       = stateType_t::normal;
     _checkpointLevel = 0;
 
-    // Whether any satisfied rule is a win / fail rule
-    bool isWin  = false;
-    bool isFail = false;
-
-    // Second, we run the specified actions for the satisfied rules in file order
-    for (auto& rule : _rules)
-    {
-      // Getting rule index
-      const auto ruleIdx = rule->getIndex();
-
-      // Run actions
-      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx) == true)
+    for (const size_t ruleIdx : _checkpointRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx))
       {
-        // Modify game state, depending on rule type
-
-        // Evaluate checkpoint rule and store tolerance if specified
-        if (rule->isCheckpointRule())
-        {
-          _checkpointLevel++;
-          _checkpointTolerance = rule->getCheckpointTolerance();
-        }
-
-        // Evaluate save state rule and path if specified -- only if the current rule label is greater than the last rule to activate this
-        if (rule->isSaveSolutionRule() && (ssize_t)ruleIdx > _saveSolutionCurrentLastRuleIdx) _saveSolutionCurrentLastRuleId = ruleIdx;
-
-        // Winning superseeds checkpoint, and failing superseeds everything
-        if (rule->isWinRule()) isWin = true;
-        if (rule->isFailRule()) isFail = true;
+        _checkpointLevel++;
+        _checkpointTolerance = _rules[ruleIdx]->getCheckpointTolerance();
       }
-    }
+
+    for (const size_t ruleIdx : _saveSolutionRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx) && (ssize_t)ruleIdx > _saveSolutionCurrentLastRuleIdx) _saveSolutionCurrentLastRuleId = ruleIdx;
+
+    bool isWin = false;
+    for (const size_t ruleIdx : _winRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx))
+      {
+        isWin = true;
+        break;
+      }
+
+    bool isFail = false;
+    for (const size_t ruleIdx : _failRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx))
+      {
+        isFail = true;
+        break;
+      }
 
     if (isWin) _stateType = stateType_t::win;
     if (isFail) _stateType = stateType_t::fail;
   }
 
   /**
-   * @brief Recomputes the current state's reward from the satisfied rules.
-   *
-   * @details Resets the reward to zero, sums the reward of every satisfied rule, and adds the
-   * game-specific reward from @ref calculateGameSpecificReward.
+   * @brief Recomputes the current state's reward from the satisfied reward rules.
    */
   __INLINE__ void updateReward()
   {
-    // First, we resetting reward to zero
     _reward = 0.0;
-
-    // Second, we get the reward from every satisfied rule
-    for (auto& rule : _rules)
-    {
-      // Getting rule index
-      const auto ruleIdx = rule->getIndex();
-
-      // Run actions
-      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx) == true)
-      {
-        // Getting reward from satisfied rule
-        const auto ruleReward = rule->getReward();
-
-        // Adding it to the state reward
-        _reward += ruleReward;
-      }
-    }
-
-    // Adding any game-specific rewards
+    for (const size_t ruleIdx : _rewardRuleIndices)
+      if (jaffarCommon::bitwise::getBitValue(_rulesStatus.data(), ruleIdx)) _reward += _rules[ruleIdx]->getReward();
     _reward += calculateGameSpecificReward();
   }
 
@@ -854,6 +779,18 @@ public:
   virtual bool ruleActionsNeededOnReload() const { return true; }
 
   /**
+   * @brief Tells whether reloading a base state before advancing a sibling input needs @ref stateUpdatePreHook / @ref stateUpdatePostHook.
+   * @return True in the base implementation (always safe).
+   */
+  virtual bool stateHooksNeededOnReloadForAdvance() const { return true; }
+
+  /**
+   * @brief Tells whether reloading a base state before advancing a sibling input needs rule actions re-run.
+   * @return Defaults to @ref ruleActionsNeededOnReload().
+   */
+  virtual bool ruleActionsNeededOnReloadForAdvance() const { return ruleActionsNeededOnReload(); }
+
+  /**
    * @brief Tells whether getting a state's allowed inputs, candidate inputs and input hash leaves the
    *        state unchanged.
    * @return false in the base implementation (always safe). A game returns true when those hooks only
@@ -954,6 +891,24 @@ protected:
 
     // Clearing the status vector evaluation
     for (size_t i = 0; i < _rules.size(); i++) jaffarCommon::bitwise::setBitValue(_rulesStatus.data(), i, false);
+
+    // Pre-index rule subsets for O(active) evaluation and reward/outcome scans
+    _actionRuleIndices.clear();
+    _checkpointRuleIndices.clear();
+    _saveSolutionRuleIndices.clear();
+    _winRuleIndices.clear();
+    _failRuleIndices.clear();
+    _rewardRuleIndices.clear();
+    for (const auto& rule : _rules)
+    {
+      const size_t idx = rule->getIndex();
+      if (!rule->getActions().empty()) _actionRuleIndices.push_back(idx);
+      if (rule->isCheckpointRule()) _checkpointRuleIndices.push_back(idx);
+      if (rule->isSaveSolutionRule()) _saveSolutionRuleIndices.push_back(idx);
+      if (rule->isWinRule()) _winRuleIndices.push_back(idx);
+      if (rule->isFailRule()) _failRuleIndices.push_back(idx);
+      if (rule->getReward() != 0.0f) _rewardRuleIndices.push_back(idx);
+    }
   }
 
   /**
@@ -1161,7 +1116,51 @@ protected:
 
   std::vector<std::unique_ptr<Rule>> _rules; ///< Game script rules, kept in a vector to preserve ordering.
 
-  std::vector<uint8_t> _rulesStatus; ///< Bit vector indicating whether each rule has been satisfied.
+  /// @brief Packed rule/outcome metadata block written and read contiguously per state.
+  struct SerializedMeta_t
+  {
+    size_t      checkpointLevel; ///< State's @ref _checkpointLevel.
+    ssize_t     savePrev;        ///< State's @ref _saveSolutionCurrentLastRuleIdx.
+    ssize_t     saveCurr;        ///< State's @ref _saveSolutionCurrentLastRuleId.
+    float       reward;          ///< State's @ref _reward.
+    stateType_t stateType;       ///< State's @ref _stateType.
+  };
+  static_assert(sizeof(SerializedMeta_t) == 32);
+
+  /**
+   * @brief Shared implementation for @ref deserializeState and @ref deserializeStateForAdvance.
+   * @param deserializer Source deserializer.
+   * @param runStateHooks Whether to invoke @ref stateUpdatePreHook and @ref stateUpdatePostHook.
+   * @param runRuleActions Whether to re-run game-specific rule actions after restoring rule bits.
+   */
+  __INLINE__ void deserializeStateInternal(jaffarCommon::deserializer::Base& deserializer, const bool runStateHooks, const bool runRuleActions)
+  {
+    if (runStateHooks) stateUpdatePreHook();
+    if (_bypassEmulatorState == false) _emulator->deserializeState(deserializer);
+    deserializeStateImpl(deserializer);
+    if (runStateHooks) stateUpdatePostHook();
+
+    SerializedMeta_t meta;
+    deserializer.popContiguous(&meta, sizeof(meta));
+    _checkpointLevel                = meta.checkpointLevel;
+    _saveSolutionCurrentLastRuleIdx = meta.savePrev;
+    _saveSolutionCurrentLastRuleId  = meta.saveCurr;
+    _reward                         = meta.reward;
+    _stateType                      = meta.stateType;
+
+    ruleUpdatePreHook();
+    deserializer.pop(_rulesStatus.data(), _rulesStatus.size());
+    if (runRuleActions) runGameSpecificRuleActions();
+    ruleUpdatePostHook();
+  }
+
+  std::vector<uint8_t> _rulesStatus;             ///< Bit vector indicating whether each rule has been satisfied.
+  std::vector<size_t>  _actionRuleIndices;       ///< Indices of rules that register at least one action.
+  std::vector<size_t>  _checkpointRuleIndices;   ///< Indices of checkpoint rules.
+  std::vector<size_t>  _saveSolutionRuleIndices; ///< Indices of save-solution rules.
+  std::vector<size_t>  _winRuleIndices;          ///< Indices of win rules.
+  std::vector<size_t>  _failRuleIndices;         ///< Indices of fail rules.
+  std::vector<size_t>  _rewardRuleIndices;       ///< Indices of rules with non-zero reward.
 
   std::vector<std::string> _printablePropertyNames; ///< Parsed property names configured to be printed.
 

@@ -217,6 +217,26 @@ public:
     return inputIdx;
   }
 
+  /** @brief Returns whether any candidate input sets were registered. */
+  __INLINE__ bool hasCandidateInputs() const { return _candidateInputSets.empty() == false; }
+
+  /**
+   * @brief Collects the input indexes of every satisfied input set into a reusable caller vector @p out.
+   * @param inputSets The input sets to evaluate.
+   * @param out Destination vector cleared and populated with satisfied input indexes.
+   */
+  __INLINE__ void getInputsFromInputSetsInto(const std::vector<std::unique_ptr<InputSet>>& inputSets, std::vector<InputSet::inputIndex_t>& out) const
+  {
+    out.clear();
+    for (const auto& inputSet : inputSets)
+      if (inputSet->evaluate() == true)
+      {
+        const auto& vec = inputSet->getInputIndexesVec();
+        out.insert(out.end(), vec.begin(), vec.end());
+        if (inputSet->getStopInputEvaluationFlag()) break;
+      }
+  }
+
   /**
    * @brief Collects the input indexes of every input set whose conditions currently evaluate to true.
    *
@@ -228,24 +248,19 @@ public:
    */
   std::vector<InputSet::inputIndex_t> getInputsFromInputSets(const std::vector<std::unique_ptr<InputSet>>& inputSets) const
   {
-    // Storage for the possible input set
     std::vector<InputSet::inputIndex_t> possibleInputs;
-
-    // For all registered input sets, see which ones satisfy their conditions and add them
-    for (const auto& inputSet : inputSets)
-      if (inputSet->evaluate() == true)
-      {
-        possibleInputs.insert(possibleInputs.end(), inputSet->getInputIndexes().begin(), inputSet->getInputIndexes().end());
-
-        // Getting stop evaluating flag
-        bool stopEvaluating = inputSet->getStopInputEvaluationFlag();
-
-        // If stop evaluation is set, then return now
-        if (stopEvaluating) break;
-      }
-
-    // Return possible inputs
+    getInputsFromInputSetsInto(inputSets, possibleInputs);
     return possibleInputs;
+  }
+
+  /**
+   * @brief Populates @p out with the inputs currently allowed for the game's state.
+   * @param out Destination vector cleared and filled with allowed input indexes.
+   */
+  __INLINE__ void getAllowedInputsInto(std::vector<InputSet::inputIndex_t>& out) const
+  {
+    getInputsFromInputSetsInto(_allowedInputSets, out);
+    _game->getAdditionalAllowedInputs(out);
   }
 
   /**
@@ -255,22 +270,37 @@ public:
    * supplied by the game via @ref Game::getAdditionalAllowedInputs.
    * @return The allowed input indexes.
    */
-  __INLINE__ const auto getAllowedInputs() const
+  __INLINE__ std::vector<InputSet::inputIndex_t> getAllowedInputs() const
   {
-    // Getting possible inputs based on the configuration file
-    auto allowedInputs = getInputsFromInputSets(_allowedInputSets);
-
-    // Getting additional inputs based on the custom game function
-    _game->getAdditionalAllowedInputs(allowedInputs);
-
+    std::vector<InputSet::inputIndex_t> allowedInputs;
+    getAllowedInputsInto(allowedInputs);
     return allowedInputs;
+  }
+
+  /**
+   * @brief Populates @p out with the inputs currently allowed by candidate input sets.
+   * @param out Destination vector cleared and filled with candidate input indexes.
+   */
+  __INLINE__ void getCandidateInputsInto(std::vector<InputSet::inputIndex_t>& out) const
+  {
+    if (_candidateInputSets.empty())
+    {
+      out.clear();
+      return;
+    }
+    getInputsFromInputSetsInto(_candidateInputSets, out);
   }
 
   /**
    * @brief Returns the inputs currently allowed by the candidate input sets.
    * @return The candidate input indexes whose input sets evaluate to true.
    */
-  __INLINE__ const auto getCandidateInputs() const { return getInputsFromInputSets(_candidateInputSets); }
+  __INLINE__ std::vector<InputSet::inputIndex_t> getCandidateInputs() const
+  {
+    std::vector<InputSet::inputIndex_t> inputs;
+    getCandidateInputsInto(inputs);
+    return inputs;
+  }
 
   /**
    * @brief Looks up the index registered for an input string.
@@ -422,6 +452,12 @@ public:
   __INLINE__ void serializeHotState(jaffarCommon::serializer::Base& serializer) const { _game->serializeState(serializer); }
   /// @brief Restores only the hot game+emulator state from @p deserializer (see Game::deserializeState for @p runRuleActions).
   __INLINE__ void deserializeHotState(jaffarCommon::deserializer::Base& deserializer, const bool runRuleActions = true) { _game->deserializeState(deserializer, runRuleActions); }
+
+  /// @brief Restores a base state's hot game+emulator data right before advancing a sibling input (see @ref Game::deserializeStateForAdvance).
+  __INLINE__ void deserializeHotStateForAdvance(jaffarCommon::deserializer::Base& deserializer, const bool runRuleActions = true)
+  {
+    _game->deserializeStateForAdvance(deserializer, runRuleActions);
+  }
 
   /// @brief Serializes only the cold input-history "path" (written once at state creation, read at
   /// solution time) into @p serializer.

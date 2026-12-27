@@ -39,32 +39,48 @@ public:
   // The input set is activated only if all conditions are met
   __INLINE__ bool evaluate() const
   {
-    for (const auto& c : _conditions)
+    for (const auto& fc : _fastConditions)
+      if (fc.evaluate() == false) return false;
+    for (const auto& c : _slowConditions)
       if (c->evaluate() == false) return false;
     return true;
   }
 
   /** @brief Adds an input index to this set. @param inputIdx The input index to add. */
-  void addInput(const inputIndex_t inputIdx) { _inputIndexes.insert(inputIdx); }
+  void addInput(const inputIndex_t inputIdx)
+  {
+    if (_inputIndexes.insert(inputIdx).second) _inputIndexesVec.push_back(inputIdx);
+  }
   /** @brief Adds a condition that must hold for this set to be active. @param condition The condition to add. */
-  void addCondition(std::unique_ptr<Condition> condition) { _conditions.push_back(std::move(condition)); }
+  void addCondition(std::unique_ptr<Condition> condition)
+  {
+    FastCondition fc;
+    if (condition->toFastCondition(fc))
+      _fastConditions.push_back(fc);
+    else
+      _slowConditions.push_back(std::move(condition));
+  }
   /** @brief Returns the input indexes contained in this set. */
   const std::unordered_set<inputIndex_t>& getInputIndexes() const { return _inputIndexes; }
+  /** @brief Returns the contiguous deduplicated input indexes contained in this set. */
+  const std::vector<inputIndex_t>& getInputIndexesVec() const { return _inputIndexesVec; }
   /** @brief Returns whether this set stops evaluation of subsequent input sets. */
   bool getStopInputEvaluationFlag() const { return _stopInputEvaluation; }
   /** @brief Sets whether this set stops evaluation of subsequent input sets. @param stopInputEvaluation The flag value. */
   void setStopInputEvaluationFlag(const bool stopInputEvaluation) { _stopInputEvaluation = stopInputEvaluation; }
 
 private:
-  /// @brief Conditions that must all hold for this input set to be active.
-  // Conditions are evaluated frequently, so this optimized for performance
-  // Operands are pre-parsed as pointers/immediates and the evaluation function
-  // is a template that is created at compilation time. Evaluated in config order.
-  std::vector<std::unique_ptr<Condition>> _conditions;
+  /// @brief Non-virtual fast conditions evaluated first on every step.
+  std::vector<FastCondition> _fastConditions;
+
+  /// @brief Fallback virtual conditions that could not be lowered to @ref FastCondition.
+  std::vector<std::unique_ptr<Condition>> _slowConditions;
 
   /// @brief Input indexes belonging to this set.
-  // Storage for game-specific actions
   std::unordered_set<inputIndex_t> _inputIndexes;
+
+  /// @brief Deduplicated flat vector of @ref _inputIndexes for allocation-free iteration.
+  std::vector<inputIndex_t> _inputIndexesVec;
 
   /// @brief If true, input sets after this one are not evaluated.
   // If this flag is true, then the other input sets after this will not be evaluated

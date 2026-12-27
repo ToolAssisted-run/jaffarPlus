@@ -515,6 +515,20 @@ public:
   }
 
   /**
+   * @brief Deserializes a state-database slab slot right before advancing a sibling input (skips redundant state hooks when safe).
+   * @param r Target runner.
+   * @param statePtr Source hot-state slot inside a state-DB slab.
+   * @param runRuleActions Whether to execute rule actions after restoring the hot state.
+   */
+  __INLINE__ void loadStateFromSlotForAdvance(Runner& r, const void* statePtr, const bool runRuleActions = true)
+  {
+    jaffarCommon::deserializer::Contiguous d(statePtr, _stateSizeRaw);
+    r.deserializeHotStateForAdvance(d, runRuleActions);
+    jaffarCommon::deserializer::Contiguous h(getHistoryPtr(statePtr), _histSize);
+    r.deserializeHistory(h);
+  }
+
+  /**
    * @brief Logs database occupancy, sizing, per-NUMA-domain figures, and reduced statistics counters.
    */
   __INLINE__ void printInfo() const

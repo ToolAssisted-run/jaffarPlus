@@ -37,8 +37,19 @@ class HashDb final
   /// threads on a light core), at about 0.4 MB of fixed memory per generation.
   static constexpr size_t _submapBits = 12;
 
-  /// @brief The hash set type of a store generation.
-  using hashSet_t = jaffarCommon::concurrent::HashSet_t<jaffarCommon::hash::hash_t, _submapBits>;
+  /// @brief Fast 128->64 mixer for already-random 128-bit MetroHash keys.
+  struct Hash128Identity
+  {
+    /**
+     * @brief Mixes a 128-bit MetroHash key into a 64-bit bucket hash.
+     * @param h 128-bit state hash.
+     * @return Mixed 64-bit hash index.
+     */
+    __INLINE__ size_t operator()(const jaffarCommon::hash::hash_t& h) const noexcept { return h.first ^ (h.second * 0x9E3779B97F4A7C15ULL); }
+  };
+
+  /// @brief The hash set type of a store generation (cache-line-aligned 64B Inner with compact SpinMutex).
+  using hashSet_t = jaffarCommon::concurrent::HashSet_t<jaffarCommon::hash::hash_t, _submapBits, Hash128Identity, jaffarCommon::concurrent::SpinMutex>;
 
   /// @brief Number of submaps of each hash set.
   static constexpr size_t _submapCount = (size_t)1 << _submapBits;
@@ -142,7 +153,7 @@ public:
     auto storeSizeMb = [this](const NUMAStore_t* s)
     {
       size_t bytes = 0;
-      for (const auto& h : s->_hashStores) bytes += getStoreSizeBytes(h);
+      for (const auto& h : s->_hashStores) bytes += getStoreSizeBytes(*h);
       return (double)bytes * toMb;
     };
 
@@ -155,12 +166,13 @@ public:
       size_t idx = 0;
       for (auto it = s->_hashStores.rbegin(); it != s->_hashStores.rend(); ++it, ++idx)
       {
+        const auto&  st  = *(*it);
         const bool   cur = (it == s->_hashStores.rbegin());
-        const size_t q   = cur ? s->getQueryCount() : it->queryCount;
-        const size_t c   = cur ? s->getCollisionCount() : it->collisionCount;
+        const size_t q   = cur ? s->getQueryCount() : st.queryCount;
+        const size_t c   = cur ? s->getCollisionCount() : st.collisionCount;
         jaffarCommon::logger::log(
             "[J+]      + %sStore %lu/%lu - Id: %lu - Created At Step: %lu, Entries: %.3f M, Size: %.1f Mb, Check Count: %lu, Collision Count: %lu (Rate %.3f%%)\n", label, idx + 1,
-            _maxStoreCount, it->id, it->age, (double)it->hashSet.size() * 1.0e-6, (double)getStoreSizeBytes(*it) * toMb, q, c, q == 0 ? 0.0 : 100.0 * (double)c / (double)q);
+            _maxStoreCount, st.id, st.age, (double)st.hashSet.size() * 1.0e-6, (double)getStoreSizeBytes(st) * toMb, q, c, q == 0 ? 0.0 : 100.0 * (double)c / (double)q);
       }
     };
 
@@ -187,13 +199,13 @@ public:
       if (g == nullptr) continue;
       l1q += g->getTotalQueryCount();
       l1c += g->getTotalCollisionCount();
-      for (const auto& s : g->_hashStores) l1entries += s.hashSet.size();
+      for (const auto& s : g->_hashStores) l1entries += s->hashSet.size();
       l1SizeMb += storeSizeMb(g);
     }
     const size_t l2q       = _l2->getTotalQueryCount();
     const size_t l2c       = _l2->getTotalCollisionCount();
     size_t       l2entries = 0;
-    for (const auto& s : _l2->_hashStores) l2entries += s.hashSet.size();
+    for (const auto& s : _l2->_hashStores) l2entries += s->hashSet.size();
 
     // Budgets: each L1 rolls at _l1MaxStoreSizeBytes and keeps up to _maxStoreCount generations
     // (times numaCount domains); L2 rolls at _maxStoreSizeBytes. The two budgets sum to the
@@ -225,13 +237,14 @@ public:
    */
   __INLINE__ bool checkHashExists(const jaffarCommon::hash::hash_t hash)
   {
-    const auto threadId = jaffarCommon::parallel::getThreadId();
+    const auto   threadId = jaffarCommon::parallel::getThreadId();
+    const size_t hval     = _l2->_hashStores.back()->hashSet.hash(hash);
 
     // Single-domain: just the one local store
     if (_l1.empty())
     {
       _l2->_threadQueryCount[threadId].value++;
-      const bool collision = probeStore(_l2, hash);
+      const bool collision = probeStore(_l2, hash, hval);
       if (collision) _l2->_threadCollisionCount[threadId].value++;
       return collision;
     }
@@ -241,7 +254,7 @@ public:
     // probeStore() also inserts the hash into L1's current store (caching it locally).
     auto* const l1 = _l1[_preferredNumaDomain];
     l1->_threadQueryCount[threadId].value++;
-    if (probeStore(l1, hash))
+    if (probeStore(l1, hash, hval))
     {
       l1->_threadCollisionCount[threadId].value++;
       return true;
@@ -252,7 +265,7 @@ public:
     // preserves complete, global dedup: every globally-new hash is registered in L2 exactly once, by
     // whichever domain first encounters it.
     _l2->_threadQueryCount[threadId].value++;
-    const bool collision = probeStore(_l2, hash);
+    const bool collision = probeStore(_l2, hash, hval);
     if (collision) _l2->_threadCollisionCount[threadId].value++;
     return collision;
   }
@@ -265,8 +278,9 @@ public:
    */
   __INLINE__ void eraseHash(const jaffarCommon::hash::hash_t hash)
   {
-    if (_l1.empty() == false) _l1[_preferredNumaDomain]->_hashStores.rbegin()->hashSet.erase(hash);
-    _l2->_hashStores.rbegin()->hashSet.erase(hash);
+    const size_t hval = _l2->_hashStores.back()->hashSet.hash(hash);
+    if (_l1.empty() == false) _l1[_preferredNumaDomain]->_hashStores.back()->hashSet.erase_with_hash(hash, hval);
+    _l2->_hashStores.back()->hashSet.erase_with_hash(hash, hval);
   }
 
   /**
@@ -278,8 +292,9 @@ public:
    */
   __INLINE__ void insertHash(const jaffarCommon::hash::hash_t hash)
   {
-    if (_l1.empty() == false) _l1[_preferredNumaDomain]->_hashStores.rbegin()->hashSet.insert(hash);
-    _l2->_hashStores.rbegin()->hashSet.insert(hash);
+    const size_t hval = _l2->_hashStores.back()->hashSet.hash(hash);
+    if (_l1.empty() == false) _l1[_preferredNumaDomain]->_hashStores.back()->hashSet.emplace_with_hash(hval, hash);
+    _l2->_hashStores.back()->hashSet.emplace_with_hash(hval, hash);
   }
 
   /**
@@ -308,9 +323,9 @@ private:
    */
   struct hashStore_t
   {
-    const size_t id; ///< The store id.
+    size_t id; ///< The store id.
 
-    const size_t age; ///< The step at which this generation was created.
+    size_t age; ///< The step at which this generation was created.
 
     size_t queryCount; ///< How many queries were made (snapshot of summed per-thread counts at roll time).
 
@@ -352,7 +367,7 @@ private:
      * @details The current (newest) generation is read/write: probing it both checks for a collision
      * and inserts the hash. The older generations are read-only and are only consulted for collisions.
      */
-    std::deque<hashStore_t> _hashStores;
+    std::deque<std::unique_ptr<hashStore_t>> _hashStores;
 
     std::vector<paddedCounter_t> _threadQueryCount; ///< Per-thread query counts for the current store, indexed by thread id.
 
@@ -426,7 +441,12 @@ private:
    */
   __INLINE__ void pushGeneration(NUMAStore_t* const s)
   {
-    s->_hashStores.push_back(hashStore_t({.id = s->_currentHashStoreId++, .age = s->_currentAge, .queryCount = 0, .collisionCount = 0}));
+    auto st            = std::make_unique<hashStore_t>();
+    st->id             = s->_currentHashStoreId++;
+    st->age            = s->_currentAge;
+    st->queryCount     = 0;
+    st->collisionCount = 0;
+    s->_hashStores.push_back(std::move(st));
     s->_sizeAtLastStep = 0;
   }
 
@@ -457,31 +477,24 @@ private:
   __INLINE__ size_t rungBytes(const size_t rungSlots) const { return _submapCount * rungSlots * _bytesPerSlot + _hashStoreFixedOverhead; }
 
   /**
-   * @brief Reverse-scans a store's hash sets (newest first), inserting into the current set and
-   *        checking-only the archived sets.
+   * @brief Reverse-scans a store's hash sets (newest first), locklessly checking archived sets and
+   *        inserting into the current set.
    *
    * @details Inserting-while-checking on the newest set means a single probe both registers the hash
-   * and detects a same-step duplicate.
+   * and detects a same-step duplicate, while older generations are checked without locking.
    * @param store The store to probe and insert into.
    * @param hash  The hash to look up / insert.
+   * @param hval  Precomputed 64-bit hash bucket value for @p hash.
    * @return true if the hash was already present in any of the store's generations (a collision).
    */
-  __INLINE__ bool probeStore(NUMAStore_t* const store, const jaffarCommon::hash::hash_t hash)
+  __INLINE__ bool probeStore(NUMAStore_t* const store, const jaffarCommon::hash::hash_t hash, const size_t hval)
   {
-    auto   itr             = store->_hashStores.rbegin();
-    size_t curHashStoreIdx = 0;
-    while (itr != store->_hashStores.rend())
-    {
-      bool collisionFound = false;
-      if (curHashStoreIdx == 0)
-        collisionFound = itr->hashSet.insert(hash).second == false;
-      else
-        collisionFound = itr->hashSet.contains(hash);
-      if (collisionFound == true) return true;
-      itr++;
-      curHashStoreIdx++;
-    }
-    return false;
+    const size_t n = store->_hashStores.size();
+    // 1. Lockless check against immutable archived generations (reverse newest-archived first)
+    for (size_t i = n - 1; i > 0; i--)
+      if (store->_hashStores[i - 1]->hashSet.contains_nolock(hash, hval)) return true;
+    // 2. Check + insert into mutable current generation under submap lock
+    return store->_hashStores.back()->hashSet.emplace_with_hash(hval, hash).second == false;
   }
 
   /**
@@ -502,7 +515,7 @@ private:
    */
   __INLINE__ bool rollStore(NUMAStore_t* const g, const size_t maxBytes, const size_t rungSlots, const bool force)
   {
-    auto&        currentHashStore = *g->_hashStores.rbegin();
+    auto&        currentHashStore = *g->_hashStores.back();
     const size_t size             = currentHashStore.hashSet.size();
     const size_t stepInserts      = size - std::min(size, g->_sizeAtLastStep);
     const size_t limit            = rungSlots > 0 ? rungEntries(rungSlots) : 0;
@@ -532,11 +545,30 @@ private:
       g->_lifetimeCollisionCount += currentHashStore.collisionCount;
       g->resetCounts();
 
-      // If we already reached the maximum hash stores, discard the oldest one
-      if (g->_hashStores.size() == _maxStoreCount) g->_hashStores.pop_front();
-
-      // Now create the new one, by pushing it from the back
-      pushGeneration(g);
+      // Recycle the oldest generation in place when within budget (zero munmap/TLB shootdowns).
+      if (g->_hashStores.size() == _maxStoreCount)
+      {
+        auto oldest = std::move(g->_hashStores.front());
+        g->_hashStores.pop_front();
+        if (getStoreSizeBytes(*oldest) <= maxBytes)
+        {
+          oldest->hashSet.reset_parallel();
+          oldest->id             = g->_currentHashStoreId++;
+          oldest->age            = g->_currentAge;
+          oldest->queryCount     = 0;
+          oldest->collisionCount = 0;
+          g->_hashStores.push_back(std::move(oldest));
+          g->_sizeAtLastStep = 0;
+        }
+        else
+        {
+          pushGeneration(g);
+        }
+      }
+      else
+      {
+        pushGeneration(g);
+      }
     }
 
     // Increasing age

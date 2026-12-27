@@ -224,3 +224,62 @@ TEST(HashDbConfig, RejectsZeroCountOrSize)
   zeroSize["Max Store Size (Mb)"] = 0.0;
   EXPECT_THROW(HashDb db(zeroSize), std::logic_error);
 }
+
+TEST(HashDbTwoTier, EraseAndArchivedLookupAcrossGenerations)
+{
+  simulateTopology(4);
+  nlohmann::json cfg;
+  cfg["Max Store Count"]     = 3;
+  cfg["Max Store Size (Mb)"] = 1.0;
+  HashDb db(cfg);
+  db.initialize();
+
+  const hash_t a = H(100001);
+  const hash_t b = H(100002);
+  const hash_t c = H(100003);
+
+  _preferredNumaDomain = 0;
+  EXPECT_FALSE(db.checkHashExists(a));
+  EXPECT_FALSE(db.checkHashExists(b));
+  // Erase b from current generation before advancing step: b becomes new again
+  db.eraseHash(b);
+  EXPECT_FALSE(db.checkHashExists(b));
+
+  // Advance twice so a moves to archived generation 2 (read lockless via contains_nolock)
+  db.advanceStep();
+  EXPECT_FALSE(db.checkHashExists(c));
+  db.advanceStep();
+
+  _preferredNumaDomain = 2;
+  EXPECT_TRUE(db.checkHashExists(a));
+  EXPECT_TRUE(db.checkHashExists(c));
+
+  const hash_t d = H(100004);
+  EXPECT_FALSE(db.checkHashExists(d));
+  db.eraseHash(d);
+  EXPECT_FALSE(db.checkHashExists(d));
+}
+
+TEST(HashDbSingleDomain, RollingAndResetParallel)
+{
+  simulateTopology(1);
+  nlohmann::json cfg;
+  cfg["Max Store Count"]     = 2;
+  cfg["Max Store Size (Mb)"] = 1.0;
+  HashDb db(cfg);
+  db.initialize();
+
+  const hash_t x = H(0xABCDEF1234ULL);
+  EXPECT_FALSE(db.checkHashExists(x));
+  db.advanceStep();
+  // x sits in an archived generation and is found via lockless archived lookup
+  EXPECT_TRUE(db.checkHashExists(x));
+  // Roll past window -> exercises reset_parallel() + pop_front()
+  uint64_t next = 1;
+  for (int step = 0; step < 12; step++)
+  {
+    for (int i = 0; i < 20000; i++) db.checkHashExists(H(next++));
+    db.advanceStep();
+  }
+  EXPECT_FALSE(db.checkHashExists(x));
+}

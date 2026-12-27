@@ -61,9 +61,8 @@ test('inputHistory',
 
 unitStateDb = executable('unit-stateDb',
       'unit/stateDb.cpp',
-      cpp_args : testCommonCppArgs + jaffarCPPFlags,
-      include_directories : jaffarIncludes,
-      dependencies : [ jaffarCommonDependency, gtestDependency, dependency('numa'), dependency('openmp') ])
+      cpp_args : testCommonCppArgs,
+      dependencies : [ jaffarDependency, gtestDependency, dependency('numa'), dependency('openmp') ])
 
 test('stateDb',
       unitStateDb,

@@ -558,7 +558,8 @@ public:
    */
   __INLINE__ uint32_t getHashStepToleranceStage(const size_t depthOffset = 0) const
   {
-    const uint64_t depth = (uint64_t)_stepCount / ((uint64_t)_frameskipRate + 1) + depthOffset;
+    if (_hashStepTolerance == 0) return 0;
+    const uint64_t depth = (_frameskipRate == 0 ? (uint64_t)_stepCount : (uint64_t)_stepCount / ((uint64_t)_frameskipRate + 1)) + depthOffset;
     return (uint32_t)(depth % ((uint64_t)_hashStepTolerance + 1));
   }
 

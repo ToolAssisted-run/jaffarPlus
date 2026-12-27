@@ -71,6 +71,16 @@ test('stateDb',
       unitStateDb,
       suite : [ 'unit' ])
 
+unitPrimitives = executable('unit-primitives',
+      'unit/primitives.cpp',
+      cpp_args : testCommonCppArgs + jaffarCPPFlags,
+      include_directories : jaffarIncludes,
+      dependencies : [ jaffarCommonDependency, gtestDependency ])
+
+test('primitives',
+      unitPrimitives,
+      suite : [ 'unit' ])
+
 ###### Adding example validator test
 
 bash = find_program('bash')

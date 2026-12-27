@@ -100,8 +100,8 @@ public:
    *
    * @details Computes the padded hot state size and its magic-reciprocal multiplier, checks per-NUMA
    * free memory, sets up per-LLC (or fallback per-NUMA) sharded current/free queues, allocates and
-   * first-touch faults all slabs on their owning NUMA node, initializes cold input-history slots, and
-   * populates every shard's free-state queue in parallel.
+   * first-touch faults all slabs on their owning NUMA node, and populates every shard's free-state queue
+   * in parallel.
    */
   __INLINE__ void initialize()
   {
@@ -357,11 +357,6 @@ public:
         }
       }
 
-    // Initialize every cold history slot (e.g. "empty" marker) in parallel
-    if (_histSize > 0)
-      for (int numaNodeIdx = 0; numaNodeIdx < _numaCount; numaNodeIdx++) JAFFAR_PARALLEL_FOR
-    for (size_t s = 0; s < _maxStatesPerNuma[numaNodeIdx]; s++) _ih->initColdSlot(&_histBuffersStart[numaNodeIdx][s * _histSize]);
-
     // Build per-shard free-slot queues in parallel across shard delegates
     _freeStateQueues.resize(_shardCount);
     std::atomic<size_t> rejectedSlots{0};
@@ -484,7 +479,6 @@ public:
     void* const slot = nb.entries.back().statePtr;
     nb.entries.pop_back();
 
-    _ih->releaseColdSlot(getHistoryPtr(slot), threadId);
     _statCounters[threadId].nextStateReplaced++;
     return slot;
   }
@@ -543,16 +537,6 @@ public:
     jaffarCommon::logger::log("[J+]  + State Size Raw:                           %lu bytes (hot %lu + cold/history %lu)\n", _stateSizeRaw + _histSize, _stateSizeRaw, _histSize);
     jaffarCommon::logger::log("[J+]  + State Size in DB:                         %lu bytes (hot %lu + %lu padding to %u, cold %lu)\n", _stateSize + _histSize, _stateSize,
                               _stateSizePadding, _JAFFAR_STATE_PADDING_BYTES, _histSize);
-    const size_t historyMem = _ih->getApproxMemoryBytes();
-    if (historyMem > 0)
-    {
-      const double MB        = 1024.0 * 1024.0;
-      const double sharedMb  = historyMem / MB;
-      const double coldMb    = currentStateCount * (double)_histSize / MB;
-      const double bitpackMb = currentStateCount * (double)(_fullStateSizeBytes - _stateSizeRaw) / MB;
-      jaffarCommon::logger::log("[J+]  + Input History (shared):                   %.1f Mb shared + %.1f Mb cold slots = %.1f Mb total (raw would be %.1f Mb)\n", sharedMb, coldMb,
-                                sharedMb + coldMb, bitpackMb);
-    }
 
     for (int i = 0; i < _numaCount; i++)
       if (i == 0 || i == _numaCount - 1)
@@ -652,7 +636,6 @@ public:
       if (stolenCount > 0)
       {
         const int numaIdx = _shardToNuma[s];
-        for (size_t j = 0; j < stolenCount; j++) _ih->releaseColdSlot(getHistoryPtr(stolen[j]), threadId);
         for (size_t j = 1; j < stolenCount; j++) cache.slots[cache.count++] = stolen[j];
         sc.distanceAccumulator += _numaDistanceMatrix[prefNuma][numaIdx] * stolenCount;
         sc.stealingFreeState += stolenCount;
@@ -738,8 +721,6 @@ public:
    */
   __INLINE__ void returnFreeState(void* const statePtr, const size_t threadId)
   {
-    _ih->releaseColdSlot(getHistoryPtr(statePtr), threadId);
-
     auto& cache = _freeStateCache[threadId];
     if (cache.count < FREE_STATE_CACHE_CAPACITY)
     {
@@ -1509,7 +1490,7 @@ private:
   /// @brief Start pointer of each NUMA domain's parallel cold-history slab.
   std::vector<uint8_t*> _histBuffersStart;
 
-  /// @brief The reference runner's input-history strategy, used for per-slot cold initialization and capture.
+  /// @brief The reference runner's input-history strategy, used for standalone snapshot capture.
   InputHistory* _ih = nullptr;
 
   /// @brief Full self-contained serialized state size (`[hot][full bit-packed history]`) for standalone snapshot buffers.

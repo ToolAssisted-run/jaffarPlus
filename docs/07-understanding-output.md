@@ -33,7 +33,6 @@ Step 154 - Exit Reason: Solution found.
 | `Engine ran out of states.` | 1 | The reachable, non-duplicate state space was **exhausted** without a win. The search is complete — no solution exists under the current rules/inputs/hashing. |
 | `Maximum step count reached.` | 2 | The search hit `Max Steps` before finding a win or exhausting the space. It was cut off, **not** completed — raise `Max Steps` (or improve guidance) to go further. |
 | `Best fell below the reference reward floor.` | 3 | `Reference Reward Floor` is enabled and, before any win, the best state's floor reward fell below the reference trace (beyond `Tolerance`, `Step Grace` steps back): the search can no longer keep pace with the reference. |
-| `Input-history trie neared its hard memory ceiling (...)` | 4 | The `Trie` input history reached 95% of its node ceiling (or ran out of nodes). The best solution so far is still saved. |
 | `Reached the reference's frame count without winning (can no longer beat it).` | 6 | `Reference Reward Floor` is enabled and the search reached the reference solution's length without a win. |
 | `Win collection complete (Max Files reached).` | 7 | `Win State Collection` was enabled and collected its `Max Files` cap of distinct win solutions. |
 | (no exit line; `[J+] Error: ...` on stderr) | 8 | An error stopped the run: a configuration error, a missing file, a failed allocation. The message says what went wrong. |
@@ -62,7 +61,7 @@ as the solution if it wins.
 
 | Field | Meaning |
 |---|---|
-| `Input History Type` | How the path of inputs to each state is stored — `None`, `Raw`, or `Trie` (`Store Input History` in the config), with its per-state cold/full sizes. |
+| `Input History Type` | How the path of inputs to each state is stored — `None` or `Raw` (`Store Input History` in the config), with its per-state cold/full sizes. |
 | `Possible Input Count` | Size of the game's full input alphabet (encoded in N bits). |
 | `Current Input Count` | How many steps deep this best state is. |
 | `Hash` | The state's content hash (used for deduplication). |

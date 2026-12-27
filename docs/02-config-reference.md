@@ -322,45 +322,22 @@ the winning `.sol` (and the intermediate best/worst solutions). One strategy is 
 
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
-| `Type` | string | yes | One of `None`, `Raw`, or `Trie`. No default — it must be set explicitly. |
-| `Max Size` | number | for `Raw` and `Trie` | Maximum number of inputs recorded. For `Raw` it sizes the per-state buffer (longer solutions are truncated). For `Trie` it bounds only the reconstructed solution/snapshot buffer; the live search path is unbounded. Omit for `None`. Both warn once when a solution is truncated. |
-| `Max Memory (Mb)` | number | no (`Trie` only) | Cap on the trie's shared node storage (16 bytes per node). Default: the RAM the engine's guard finds left after the state and hash databases (90% of free RAM minus both). The search stops gracefully near the cap. |
+| `Type` | string | yes | One of `None` or `Raw`. No default — it must be set explicitly. |
+| `Max Size` | number | for `Raw` | Maximum number of inputs recorded (sizes the per-state bit-packed buffer; longer solutions are truncated with a one-time warning). Omit for `None`. |
 
 ```jsonc
-"Store Input History": { "Type": "Trie", "Max Size": 5000 }   // recommended default
-"Store Input History": { "Type": "Raw",  "Max Size": 5000 }   // classic, self-contained
+"Store Input History": { "Type": "Raw",  "Max Size": 5000 }   // recommended default
 "Store Input History": { "Type": "None" }                      // no solutions, smallest state
 ```
 
 #### How the strategies store the path
 
-Because the search branches, the many states it holds at once share large common prefixes. Suppose it is
-holding three states reached by these input paths (`R`=Right, `L`=Left, `A`/`B`=other inputs):
-
-```
-  start ─R─R─┬─A─┬─L   → state P   (path: R R A L)
-             │   └─R   → state Q   (path: R R A R)
-             └─B       → state W   (path: R R B)
-```
-
-**`Raw`** — every state carries its *entire* path, in a fixed `Max Size`-wide bit-packed buffer:
+**`Raw`** — every state carries its *entire* path in a fixed `Max Size`-wide bit-packed buffer:
 
 ```
   P: [R][R][A][L]·············   (· = unused, padded to Max Size)
   Q: [R][R][A][R]·············
   W: [R][R][B]················
-        └──┴──┘  the shared "R R (A)" prefix is duplicated in every state
-```
-
-**`Trie`** — the paths live *once* in a shared tree of moves; each state stores only the 8-byte id of
-its leaf node (every state of a step has the same depth, so the step count is not stored per state):
-
-```
-  shared trie:                 states (8 bytes each):
-    root─R─R─┬─A─┬─L  «nL»        P → nL
-             │   └─R  «nR»        Q → nR
-             └─B      «nB»        W → nB
-        the "R R A" prefix is stored ONCE and shared by P and Q
 ```
 
 **`None`** — only the step count is kept; the inputs are discarded:
@@ -371,54 +348,19 @@ its leaf node (every state of a step has the same depth, so the step count is no
 
 #### Trade-offs
 
-|                         | `None`            | `Raw`                                   | `Trie`                                       |
-|-------------------------|-------------------|-----------------------------------------|----------------------------------------------|
-| Per-state footprint     | 0 B               | fixed `Max Size × bits/input` (e.g. ~4 KB at 8000 steps) | 8 B (node id), plus 16 B per node of the shared tree |
-| Total path memory       | ~none             | grows as *states × depth* (prefixes duplicated) | *shared prefixes* → size of the path tree (far smaller) |
-| Reconstruct a `.sol`?   | no                | yes                                     | yes                                          |
-| Shared structure        | none              | none (each state self-contained)        | one reference-counted trie (sharded → contention-free) |
-| Path length limit       | counter only      | capped at `Max Size` (longer truncates) | unbounded live; `Max Size` only caps the reconstructed `.sol` |
-| Search throughput       | baseline          | baseline                                | ~same as `Raw` at full thread count          |
+|                         | `None`            | `Raw`                                   |
+|-------------------------|-------------------|-----------------------------------------|
+| Per-state footprint     | 0 B               | fixed `Max Size × bits/input` (e.g. ~4 KB at 8000 steps) |
+| Reconstruct a `.sol`?   | no                | yes                                     |
+| Shared structure        | none              | none (each state self-contained)        |
+| Path length limit       | counter only      | capped at `Max Size` (longer truncates) |
 
 - **`None`** — *Pros:* smallest possible state, zero path bookkeeping. *Cons:* no solution can be written.
   *Use when* you only care whether a win is reachable (benchmarks, reachability checks), not the inputs.
 - **`Raw`** — *Pros:* dead simple and fully self-contained — no shared structure, no cross-thread
-  coordination, perfectly predictable memory. *Cons:* every state pays for a full `Max Size`-wide buffer
-  regardless of its actual depth, and sibling states duplicate their shared prefixes, so total memory
-  balloons on deep/wide searches; solutions longer than `Max Size` are truncated.
-  *Use when* searches are short/shallow, or you want the simplest behavior and memory is not the bottleneck.
-- **`Trie`** — *Pros:* tiny per-state footprint (8 bytes, independent of depth); total path memory scales
-  with the *shared* path tree instead of states × depth, so it is far smaller exactly on the large
-  searches where it matters; the live path is unbounded. *Cons:* it is a shared, reference-counted
-  structure (more machinery internally); writing a solution walks the leaf node back to the root — an
-  `O(depth)` step, but only at snapshot/solution time, not during the search. **Its total memory is *not*
-  bounded by the State DB and has a hard ceiling that very deep searches can hit — see the caution below.**
-  *Use when* searches are deep or large (the common case) — this is the recommended default. The smaller
-  per-state size also lets more states fit in the database (see *State Size* in
-  [Understanding the Output](07-understanding-output.md)).
-
-> [!IMPORTANT]
-> **The `Trie` pool grows *unbounded* and has a hard ceiling — keep an eye on it.** Unlike `Raw` (whose
-> history lives *inside* each state slot and is therefore bounded by `State Database → Max Size (Mb)`), the
-> `Trie` is a **separate shared structure** that grows roughly as **live-states × path-depth** (minus shared
-> prefixes) and is **not counted in the State DB budget**. Two things to watch:
->
-> - **It has a node-storage cap.** The node pool is capped at `Max Memory (Mb)`, or by default at the RAM
->   the state and hash databases leave free (the startup log prints the cap). The engine's startup RAM guard
->   counts that cap, and the search **stops *gracefully*** when the pool nears it — exit reason
->   *"Input-history trie neared its hard memory ceiling"*, with the best result of the previous step saved —
->   instead of a worker hitting the wall mid-step and terminating the whole run. If you hit this, switch to
->   `Raw` or **reduce the State DB size** (fewer live states ⇒ the trie grows more slowly and reaches deeper
->   first).
-> - **Prefix-sharing fades with depth, so `Trie` can lose to `Raw` on very deep searches.** `Raw`'s per-state
->   cost is *fixed* (`Max Size`-wide); the trie's grows ~linearly with depth as deep frontier states stop
->   sharing tails. Past a crossover depth the trie can use **more** total memory than `Raw` would — while
->   `Raw` stays bounded by the State DB (no separate pool, no ceiling).
->
-> **Watch the `Input History (shared): … Mb … = … Mb total (raw would be … Mb)` line** in the per-step output
-> ([Understanding the Output](07-understanding-output.md)): if the trie's total climbs toward its ceiling, or
-> rises above the *“raw would be”* figure, prefer `Raw` and size the State DB to the RAM you have. `Trie`
-> stays the better default for short-to-moderate-depth searches with healthy prefix sharing.
+  coordination, perfectly predictable memory bounded strictly by `State Database → Max Size (Mb)`.
+  *Cons:* every state pays for a full `Max Size`-wide buffer regardless of its actual depth, and
+  solutions longer than `Max Size` are truncated.
 
 ### Runner Configuration → Frameskip
 

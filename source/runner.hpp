@@ -53,7 +53,7 @@ public:
 
     _hashStepTolerance = jaffarCommon::json::popNumber<uint32_t>(configRemaining, "Hash Step Tolerance");
 
-    // The input-history strategy (None / Raw / Trie) is selected and validated by the InputHistory
+    // The input-history strategy (None / Raw) is selected and validated by the InputHistory
     // factory from this object; stored here and built in initialize() once the input set is known.
     _inputHistoryConfig = jaffarCommon::json::popObject(configRemaining, "Store Input History");
 
@@ -118,14 +118,7 @@ public:
     if (_frameskipUseCustomInput) _frameskipCustomInputIdx = getInputIndex(_frameskipCustomInput);
 
     // Build the configured input-history strategy now that the input set (hence _maxInputIndex) is known.
-    // Worker runners share a backing injected by the engine (setInputHistoryBacking); a standalone runner
-    // (player / driver) makes its own private backing here.
-    if (_historyBacking == nullptr)
-    {
-      _historyBacking = inputHistory::createSharedBacking(_inputHistoryConfig, _historyNumShards);
-      _historyShardId = 0;
-    }
-    _inputHistory = inputHistory::create(_inputHistoryConfig, (uint32_t)_maxInputIndex, _historyNumShards, _historyShardId, _historyBacking);
+    _inputHistory = inputHistory::create(_inputHistoryConfig, (uint32_t)_maxInputIndex);
 
     // "Bypass Hash Calculation" takes the hash straight from the game, which must provide one (the default is
     // a constant, which would make every state a duplicate of the first)
@@ -134,19 +127,6 @@ public:
 
     _isInitialized = true;
   }
-
-  /// @brief Injects the shared input-history backing (e.g. the engine's one trie) plus this runner's
-  /// free-list shard (its worker thread id) and the shard count, so all workers share one structure while
-  /// allocating/freeing contention-free. Must be called before @ref initialize.
-  __INLINE__ void setInputHistoryBacking(const std::shared_ptr<void>& backing, const uint32_t shardId, const uint32_t numShards)
-  {
-    _historyBacking   = backing;
-    _historyShardId   = shardId;
-    _historyNumShards = numShards;
-  }
-
-  /// @brief The configured "Store Input History" object (used by the engine to build the shared backing).
-  __INLINE__ const nlohmann::json& getInputHistoryConfig() const { return _inputHistoryConfig; }
 
   /// @brief The input-history strategy in use (for the StateDb's per-slot manager operations).
   __INLINE__ InputHistory* getInputHistory() const { return _inputHistory.get(); }
@@ -427,7 +407,7 @@ public:
   {
     _game->deserializeState(deserializer);
     // The step counter is not part of the stream; the caller sets it (via setStepCount/setSearchStep) before
-    // deserializing so strategies that rebuild from the path length (the trie) have it available.
+    // deserializing so history decoding sees the state's depth.
     _inputHistory->deserializeFull(deserializer, _stepCount);
   }
 
@@ -646,13 +626,10 @@ private:
   uint32_t _hashStepTolerance; ///< Hash step tolerance, used to derive the hash-step-tolerance stage.
 
   // --- Input history (strategy-agnostic) -----------------------------------------------------------
-  nlohmann::json                _inputHistoryConfig; ///< The "Store Input History" config object (selects None/Raw/Trie).
+  nlohmann::json                _inputHistoryConfig; ///< The "Store Input History" config object (selects None/Raw).
   std::unique_ptr<InputHistory> _inputHistory;       ///< The configured strategy instance (built in initialize()).
   size_t _stepCount = 0; ///< Inputs applied so far (the state's depth). Runner-owned, NOT serialized; set per search step by the engine/driver (@ref setSearchStep) or the player,
                          ///< and advanced by @ref pushInput. Feeds Hash Step Tolerance and bounds solution reconstruction.
-  std::shared_ptr<void> _historyBacking;       ///< Shared backing (e.g. the one trie), injected by the engine or owned privately.
-  uint32_t              _historyShardId   = 0; ///< This runner's contention-free free-list shard (its worker thread id).
-  uint32_t              _historyNumShards = 2; ///< Shard count of the backing (engine: threadCount+1; standalone: 2).
 
   bool _bypassHashCalculation; ///< Whether @ref computeHash returns the game's direct hash instead of hashing via MetroHash128.
 

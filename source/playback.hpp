@@ -267,7 +267,7 @@ public:
    */
   void loadStepData(const size_t stepId)
   {
-    // Restoring the step counter first (it feeds the hash stage, and the trie rebuilds its path for that depth)
+    // Restoring the step counter first (it feeds the hash stage and history decoding for that depth)
     const auto& step = _sequence.at(std::min(stepId, _sequence.size() - 1));
     _runner->setStepCount(step.stepCount);
 

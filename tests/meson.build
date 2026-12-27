@@ -48,9 +48,7 @@ test('hashDb',
       unitHashDb,
       suite : [ 'unit' ])
 
-# Input-history strategies (None / Raw / shared-prefix Trie), the strict factory, and the underlying
-# SequenceTrie (sharing, ref-count GC, concurrent sharded free lists). Needs threads for the concurrency
-# test; the trie uses std::atomic/std::mutex (no numa, no OpenMP).
+# Input-history strategies (None / Raw) and the strict factory.
 unitInputHistory = executable('unit-inputHistory',
       'unit/inputHistory.cpp',
       cpp_args : testCommonCppArgs + jaffarCPPFlags,
@@ -246,7 +244,7 @@ test('gridWalker_wincollect',
       suite : [ 'runs', 'TestEmulator', 'gridWalker' ])
 
 # The full-database and multi-thread paths: stealing, replacing a worker's worst new state, the
-# checkpoint cohort guard, periodic saves, Raw and Trie histories, and an explicit batch size.
+# checkpoint cohort guard, periodic saves, Raw input history, and an explicit batch size.
 test('gridWalker_full_database',
       bash,
       workdir : meson.current_source_dir() + '/testEmulator',

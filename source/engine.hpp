@@ -280,23 +280,8 @@ public:
     // Resetting last active manually solution save rule id
     _manualSaveSolutionActiveLastRuleId = -1;
 
-    // Create the one shared input-history backing (e.g. the trie, for the "Trie" strategy; null for
-    // raw/none) and inject it into every worker runner BEFORE they initialize, so all workers share it.
-    // It is sized with one free-list shard per worker thread plus one for the driver's intermediate-result
-    // thread (contention-free alloc/free). The StateDb reaches the strategy via the reference runner.
-    _inputHistoryBacking = inputHistory::createSharedBacking(_runners[0]->getInputHistoryConfig(), _threadCount + 1);
-
     // Initializing runners, one per thread
-    runOnAllThreads(
-        [&]()
-        {
-          // Creating thread's own runner (index by OpenMP thread id, consistent with construction/workerFunction)
-          auto& r = _runners[jaffarCommon::parallel::getThreadId()];
-
-          // Share the one backing (prefix sharing) and give each worker its own free-list shard (its thread id).
-          r->setInputHistoryBacking(_inputHistoryBacking, (uint32_t)jaffarCommon::parallel::getThreadId(), _threadCount + 1);
-          r->initialize();
-        });
+    runOnAllThreads([&]() { _runners[jaffarCommon::parallel::getThreadId()]->initialize(); });
 
     // Whether the hash depends on the depth (reference pins at a later depth are then hashed with its stage)
     _hashStepToleranceActive = _runners[0]->getHashStepTolerance() > 0;
@@ -322,7 +307,7 @@ public:
       // HashDb::getRungSlots), but malloc keeps tables freed while the generations grow and roll resident
       // for later ones, and a step inserting more hashes than a generation holds grows it past the budget
       // (HashDb warns): reserve 2x the hash budget. (Before generations rolled by their size limit, a
-      // 270 GB state+hash config peaked at ~520 GB RSS = state + ~2*hash + trie and was OOM-killed.)
+      // 270 GB state+hash config peaked at ~520 GB RSS = state + ~2*hash and was OOM-killed.)
       const size_t hashPeak = hashBudget * 2;
       size_t       freeRam  = 0;
       for (int i = 0; i < _numaCount; i++)
@@ -333,33 +318,18 @@ public:
       }
       const size_t usable = (size_t)((double)freeRam * 0.90); // 10% headroom: emulators, OS, fragmentation
 
-      // Shared input-history trie: an uncounted structure that grows ~ live-states x depth up to its node
-      // cap. The cap is "Max Memory (Mb)" if configured, otherwise whatever the databases leave of the usable
-      // RAM; the driver stops the run gracefully near it. (0 for None/Raw.)
-      size_t historyBound = 0;
-      if (_inputHistoryBacking != nullptr)
-      {
-        const size_t configured = inputHistory::getConfiguredMaxMemoryBytes(_runners[0]->getInputHistoryConfig());
-        const size_t remaining  = usable > stateBudget + hashPeak ? usable - stateBudget - hashPeak : 0;
-        inputHistory::setSharedBackingMaxMemoryBytes(_inputHistoryBacking, configured > 0 ? configured : remaining);
-        historyBound = inputHistory::getSharedBackingMaxMemoryBytes(_inputHistoryBacking);
-        jaffarCommon::logger::log("[J+] Input-history trie node storage cap:         %.3f GB%s\n", (double)historyBound / (1024.0 * 1024.0 * 1024.0),
-                                  configured > 0 ? "" : " (the RAM left by the databases; set 'Max Memory (Mb)' to choose)");
-      }
-      const size_t totalBudget = stateBudget + hashPeak + historyBound;
+      const size_t totalBudget = stateBudget + hashPeak;
       if (totalBudget > usable)
       {
         const double GB = 1024.0 * 1024.0 * 1024.0;
         JAFFAR_THROW_RUNTIME("Configured database budget exceeds available memory:\n"
                              "  State DB ('Max Size (Mb)' + per-state queues)                = %.1f GB\n"
                              "  Hash DB peak (2 x 'Max Store Size' x 'Max Store Count')      = %.1f GB\n"
-                             "  Input-history trie (node-storage cap)                        = %.1f GB\n"
                              "  TOTAL                                                        = %.1f GB\n"
                              "  Usable (90%% of %.1f GB free RAM)                             = %.1f GB\n"
-                             "Reduce 'State Database/Max Size (Mb)', 'Hash Database/Max Store Size (Mb)' and/or 'Store Input History/Max Memory (Mb)'.\n"
-                             "NOTE: the hash DB reserves 2x its budget (discarded generations may stay resident in malloc); the\n"
-                             "Trie input-history is a separate structure that grows up to its node ceiling. Both are otherwise uncounted.\n",
-                             (double)stateBudget / GB, (double)hashPeak / GB, (double)historyBound / GB, (double)totalBudget / GB, (double)freeRam / GB, (double)usable / GB);
+                             "Reduce 'State Database/Max Size (Mb)' and/or 'Hash Database/Max Store Size (Mb)'.\n"
+                             "NOTE: the hash DB reserves 2x its budget (discarded generations may stay resident in malloc).\n",
+                             (double)stateBudget / GB, (double)hashPeak / GB, (double)totalBudget / GB, (double)freeRam / GB, (double)usable / GB);
       }
     }
 
@@ -747,13 +717,6 @@ public:
   auto getWinStatesFound() const { return _winStates.load(); }
   /** @brief Returns the number of states currently held in the state database. */
   auto getStateCount() const { return _stateDb->getStateCount(); }
-
-  /** @brief Hard memory ceiling (bytes) of the shared input-history backing; 0 for None/Raw (no ceiling). */
-  size_t getInputHistoryMaxMemoryBytes() const { return inputHistory::getSharedBackingMaxMemoryBytes(_inputHistoryBacking); }
-  /** @brief Current (approximate) live memory (bytes) of the shared input-history backing; 0 for None/Raw. */
-  size_t getInputHistoryApproxMemoryBytes() const { return inputHistory::getSharedBackingApproxMemoryBytes(_inputHistoryBacking); }
-  /** @brief True if the shared input-history backing (the Trie) has hit its hard node-storage ceiling. */
-  bool isInputHistoryExhausted() const { return inputHistory::isSharedBackingExhausted(_inputHistoryBacking); }
 
   /**
    * @brief Logs engine status: timing breakdown, throughput, state counts, checkpoints, databases, and detected candidate inputs.
@@ -1643,10 +1606,6 @@ private:
 
   /// @brief Thread-safe state database holding the current and next step's states.
   std::unique_ptr<jaffarPlus::StateDb> _stateDb;
-
-  /// @brief The one shared input-history backing (e.g. the trie) shared by all worker runners; an opaque
-  /// handle owned for the whole search. Null for the raw/none strategies, which have no shared structure.
-  std::shared_ptr<void> _inputHistoryBacking;
 
   /// @brief Whether hashing is enabled. Games that cannot loop skip the hash DB to save memory and computation.
   bool   _hashDbEnabled;

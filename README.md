@@ -1,17 +1,26 @@
 
-[![Build and Run Tests](https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml/badge.svg)](https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml) [![codecov](https://codecov.io/gh/SergioMartin86/jaffarPlus/graph/badge.svg?token=B9KMR864ZP)](https://codecov.io/gh/SergioMartin86/jaffarPlus)
+<p align="center">
+	<img src="jaffar.png" alt="JaffarPlus" height="80" align="middle">
+	&nbsp;&nbsp;
+	<picture>
+		<source media="(prefers-color-scheme: dark)" srcset="docs/logotype-dark.svg">
+		<img src="docs/logotype.svg" alt="JAFFARPLUS" width="370" align="middle">
+	</picture>
+</p>
 
-# JaffarPlus
+<p align="center">
+	<strong>JaffarPlus is a high-performance, parallel search engine for producing tool-assisted speedruns (TAS).</strong>
+</p>
 
-![](jaffar.png)
+<p align="center">
+	<a href="https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml"><img src="https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml/badge.svg" alt="Build and Run Tests"></a>
+	<a href="https://codecov.io/gh/SergioMartin86/jaffarPlus"><img src="https://codecov.io/gh/SergioMartin86/jaffarPlus/graph/badge.svg?token=B9KMR864ZP" alt="codecov"></a>
+</p>
 
-**JaffarPlus is a high-performance, parallel search engine for producing tool-assisted speedruns (TAS).**
-
-You point it at a game (through an emulation core), describe which inputs are legal and what "better"
-means (a *reward*), and it explores the reachable game states across all of your CPU cores to find
-the best input sequence it can — for a TAS, usually the fastest route to a win. It is a
-*reward-guided breadth-first search*: it explores by increasing solution length, so the first
-solution it finds is a shortest one, while always expanding the most promising states first.
+Given an emulation core, a set of allowed inputs, and a reward function, JaffarPlus runs a parallel,
+reward-guided breadth-first search over reachable game states. It explores in order of increasing
+frame count while prioritizing higher-reward states, so the first winning sequence found is
+time-optimal within the explored frontier.
 
 <div align="center">
 <table>

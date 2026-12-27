@@ -61,6 +61,16 @@ test('inputHistory',
       unitInputHistory,
       suite : [ 'unit' ])
 
+unitStateDb = executable('unit-stateDb',
+      'unit/stateDb.cpp',
+      cpp_args : testCommonCppArgs + jaffarCPPFlags,
+      include_directories : jaffarIncludes,
+      dependencies : [ jaffarCommonDependency, gtestDependency, dependency('numa'), dependency('openmp') ])
+
+test('stateDb',
+      unitStateDb,
+      suite : [ 'unit' ])
+
 ###### Adding example validator test
 
 bash = find_program('bash')

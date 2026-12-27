@@ -2,7 +2,7 @@
 
 /**
  * @file stateDb.hpp
- * @brief Per-NUMA-domain database of serialized game states, with reward-ordered queues that feed
+ * @brief Per-NUMA/LLC-sharded database of serialized game states, with reward-ordered queues that feed
  *        the search one step at a time and a free-slot pool the workers draw from.
  */
 
@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <jaffarCommon/bitwise.hpp>
 #include <jaffarCommon/concurrent.hpp>
 #include <jaffarCommon/deserializers/contiguous.hpp>
@@ -21,11 +22,9 @@
 #include <jaffarCommon/serializers/contiguous.hpp>
 #include <limits>
 #include <memory>
+#include <omp.h>
 #include <utmpx.h>
 #include <vector>
-#if defined(__GLIBCXX__) && defined(_OPENMP)
-#include <parallel/algorithm>
-#endif
 
 /// @brief Alignment boundary (in bytes) each stored state is padded up to, for vectorized access and false-sharing avoidance.
 #define _JAFFAR_STATE_PADDING_BYTES 16
@@ -34,46 +33,31 @@ namespace jaffarPlus
 {
 
 /**
- * @brief Stores serialized game states across the machine's NUMA domains and serves them to the
- *        search engine in reward-ordered, per-step batches.
+ * @brief Stores serialized game states across the machine's NUMA domains and LLC-sharded queues,
+ *        serving them to the search engine in reward-ordered, per-step batches.
  *
- * @details Each NUMA domain owns a contiguous slab of state slots (allocated on that node), a
- * free-slot queue of unused slots and a "current" queue that the workers drain during a step. The
- * states produced during a step are collected per worker thread, unordered, in a private "next"
- * buffer of {reward, slot} entries. The lifecycle is: workers @ref pushState into their own next
- * buffer; @ref advanceStep gathers all next entries by owning NUMA domain, sorts each domain's
- * entries best-reward first in parallel, and lays the slot pointers into that domain's current
- * queue; workers then @ref popState / @ref popStates the current queue. Slots are obtained with
- * @ref getFreeState and recycled with @ref returnFreeState, both fronted by a per-thread free-slot
- * cache. When no slot is free and no unexpanded current state is left to steal, a worker may
- * replace the worst state of its OWN next buffer with a better new one (@ref evictWorseNextState);
- * for that the buffer is turned into a private min-heap the first time it is needed in a step.
- * The per-domain queues are only allocated for NUMA domains that own a delegate worker thread;
- * other domains hold null queue pointers, which the access paths skip.
+ * @details Each NUMA domain owns a contiguous slab of state slots (allocated on that node) and a
+ * parallel cold history slab. Within each active NUMA domain, current-state DrainBuffers and
+ * free-slot queues are sharded across its Last-Level Cache (LLC) domains so concurrent pop/getFree/
+ * return operations avoid cross-chiplet atomic bouncing. Workers collect produced states per thread
+ * in private next buffers; @ref advanceStep gathers them per NUMA domain, sorts them best-reward first
+ * with an OpenMP-parallel MSD/LSD float radix sort, and scatters their pointers across that
+ * domain's LLC current-state queues.
  */
 class StateDb
 {
 public:
   /**
    * @brief Constructs the state database and reads its maximum size from configuration.
-   * @param r      The runner whose states will be serialized into and deserialized out of the database.
-   * @param config Configuration object; the "Max Size (Mb)" field sets the database's maximum size (the
-   *        key is consumed; the caller checks for leftovers).
-   *
-   * @details Reads "Max Size (Mb)" from @p config. If the environment variable
-   * `JAFFAR_ENGINE_OVERRIDE_MAX_STATEDB_SIZE_MB` is set, its value overrides that maximum.
+   * @param r Runner whose serialized state sizes determine slab capacity.
+   * @param config JSON object supplying `"Max Size (Mb)"` (also overridable via `JAFFAR_ENGINE_OVERRIDE_MAX_STATEDB_SIZE_MB`).
    */
   StateDb(Runner& r, nlohmann::json& config) : _runner(&r)
   {
-    // Initialization message
     jaffarCommon::logger::log("[J+] Initializing State Database...\n");
 
-    ///////// Getting original state sizes from the runner
-
-    // Checking maximum db sizes per each numa group
+    // Getting maximum state db size from config (optionally overridden from env)
     _maxSizeMb = jaffarCommon::json::popNumber<size_t>(config, "Max Size (Mb)");
-
-    // Overriding if provided
     getEnvironmentUnsigned("JAFFAR_ENGINE_OVERRIDE_MAX_STATEDB_SIZE_MB", _maxSizeMb);
   }
 
@@ -81,11 +65,10 @@ public:
   __INLINE__ size_t getMaxBudgetBytes() const { return _maxSizeMb * 1024UL * 1024UL; }
 
   /**
-   * @brief Memory the per-state queue structures can take on top of the slabs, in bytes (used by the
-   *        engine's combined RAM guard, which runs before @ref initialize).
-   * @return The estimated state count times the queue bytes per state: one entry in the domain sort
-   *         buffer, up to two in the per-thread next-state buffers (vectors grow by doubling), one in the
-   *         parallel sort's temporary, and one pointer in the current-state buffer.
+   * @brief Memory the per-state queue structures can take on top of the slabs, in bytes.
+   * @details Worst-case sum per state slot: two entries in the domain's radix sort/scratch buffers, up
+   *          to two in the per-thread next-state buffers (vectors grow by doubling), and one pointer in
+   *          the current-state buffer.
    */
   __INLINE__ size_t getQueueOverheadBytes() const
   {
@@ -97,19 +80,15 @@ public:
   }
 
   /**
-   * @brief Frees the per-NUMA state slabs, history slabs, current-state queues and next-state sort
-   *        buffers allocated in @ref initialize().
-   *
-   * @details Only delegate domains hold slabs, a queue and a sort buffer; the remaining entries are
-   * nullptr and are skipped.
+   * @brief Frees the per-NUMA state slabs, history slabs, sharded current-state queues and sort buffers.
    */
   ~StateDb()
   {
-    // Free the per-NUMA queues allocated with `new` in initialize() (one per delegate domain; the
-    // other entries are nullptr, which delete safely ignores).
-    for (auto* queue : _numaCurrentStateQueues) delete queue;
+    for (auto* queue : _shardCurrentStateQueues) delete queue;
     for (size_t i = 0; i < _numaSortBuffers.size(); i++)
       if (_numaSortBuffers[i] != nullptr) numa_free(_numaSortBuffers[i], _maxStatesPerNuma[i] * sizeof(nextEntry_t));
+    for (size_t i = 0; i < _numaSortScratch.size(); i++)
+      if (_numaSortScratch[i] != nullptr) numa_free(_numaSortScratch[i], _maxStatesPerNuma[i] * sizeof(nextEntry_t));
     for (size_t i = 0; i < _internalBuffersStart.size(); i++)
       if (_internalBuffersStart[i] != nullptr) numa_free(_internalBuffersStart[i], _allocableBytesPerNuma[i]);
     for (size_t i = 0; i < _histBuffersStart.size(); i++)
@@ -117,81 +96,69 @@ public:
   }
 
   /**
-   * @brief Allocates and initializes the per-NUMA state slabs, queues, and per-thread caches.
+   * @brief Allocates and initializes the per-NUMA state slabs, LLC-sharded queues, and per-thread caches.
    *
-   * @details Queries the runner's state size and pads it up to @ref _JAFFAR_STATE_PADDING_BYTES.
-   * Allocates per-thread statistics counters and free-slot caches. Splits the configured maximum
-   * size evenly across the NUMA domains that own a worker (delegate) thread -- domains without one
-   * get no storage --, verifies each domain has enough free memory for its slabs and per-slot queue
-   * structures (throwing otherwise), and derives the per-domain maximum state counts. For each NUMA
-   * domain that owns a delegate thread it creates the current-state DrainBuffer (reserved to the
-   * domain's state count) and the next-state sort buffer (one entry per slot); it also creates the
-   * empty per-thread next-state buffers. It then allocates the per-domain contiguous state slab on
-   * that node, touches one byte per page of the slabs and sort buffers to fault them in, and fills
-   * the domain's free-state queue with pointers to every slot.
-   * @throws A runtime error if a domain's requested memory exceeds its free space, if a domain's
-   *         state count exceeds the free-slot queue's capacity limit (2^30), or if a NUMA
-   *         allocation fails.
+   * @details Computes the padded hot state size and its magic-reciprocal multiplier, checks per-NUMA
+   * free memory, sets up per-LLC (or fallback per-NUMA) sharded current/free queues, allocates and
+   * first-touch faults all slabs on their owning NUMA node, initializes cold input-history slots, and
+   * populates every shard's free-state queue in parallel.
    */
   __INLINE__ void initialize()
   {
-    // Getting game state size. The hot slot holds only the game+emulator state the search hashes and
-    // advances each step; the per-state path (input history + step counter) goes to a parallel cold slab.
-    _ih           = _runner->getInputHistory(); // reference strategy for per-slot manager ops
-    _stateSizeRaw = _runner->getHotStateSize();
-    _histSize     = _runner->getHistorySize();
-    // Standalone buffers hold the FULL self-contained serialize ([hot]+[full history]). In trie mode the
-    // cold slot's history (a node id) is smaller than the full history (the reconstructed bit-packed
-    // buffer), so the full size is the runner's own getStateSize(), not _stateSizeRaw + _histSize.
+    // Cold (input history) and hot (emulator/game state) sizes from the runner
+    _ih                 = _runner->getInputHistory();
+    _stateSizeRaw       = _runner->getHotStateSize();
+    _histSize           = _runner->getHistorySize();
     _fullStateSizeBytes = _runner->getStateSize();
 
-    // States are stored raw (uncompressed). We align each state to a padding boundary to favor
-    // vectorized access and prevent false sharing.
-    _stateSize = _stateSizeRaw;
-
-    // Padding state size to enforce alignment and prevent false sharing as much as possible
+    // Calculating padded hot state size, aligned to _JAFFAR_STATE_PADDING_BYTES
+    _stateSize                 = _stateSizeRaw;
     const size_t baseStateSize = _stateSize;
     if (_stateSize % _JAFFAR_STATE_PADDING_BYTES != 0) _stateSize = ((baseStateSize / _JAFFAR_STATE_PADDING_BYTES) + 1) * _JAFFAR_STATE_PADDING_BYTES;
-
-    // Padding is the difference between the aligned state size and the raw one
     _stateSizePadding = _stateSize - baseStateSize;
 
-    // Allocating/zeroing the per-thread statistics counters. These were previously global atomics
-    // bumped on every pop/get-free; at high thread count that single-cache-line ping-pong cost more
-    // than the work it measured. They are now plain per-thread counters (indexed by the dense OpenMP
-    // thread id) reduced only when printInfo() is called.
-    _statCounters.assign(_threadCount, statCounters_t{});
+    // Precompute exact 64-bit magic reciprocal for fast slot index computation:
+    // For s > 1, k = floor(log2(s)), shift = 63 + k, M = ceil(2^(63+k) / s) <= 2^63 (fits in uint64_t).
+    // For any diff = i * s with i < 2^30 and s < 2^30, ((__uint128_t)diff * M) >> shift == i exact.
+    _stateSizeInvMult  = 0;
+    _stateSizeInvShift = 0;
+    if (_stateSize > 1)
+    {
+      const uint32_t k   = 63u - (uint32_t)__builtin_clzll((uint64_t)_stateSize);
+      _stateSizeInvShift = (uint8_t)(63u + k);
+      _stateSizeInvMult  = (uint64_t)((((__uint128_t)1 << _stateSizeInvShift) + (uint64_t)_stateSize - 1) / (uint64_t)_stateSize);
+    }
 
-    // Allocating/zeroing the per-thread free-slot caches (empty at start)
+    // Allocating per-thread statistics counters and free-slot caches (all zero-initialized)
+    _statCounters.assign(_threadCount, statCounters_t{});
     _freeStateCache.assign(_threadCount, freeStateCache_t{});
 
-    // Splitting state database equally among the numa domains that have worker threads. The others are
-    // never written to (no thread allocates or pushes there), so they get no storage at all.
+    // Distributing memory only across NUMA domains that actually have worker threads
     size_t activeNumaCount = 0;
     for (int i = 0; i < _numaCount; i++)
       if (isNumaDomainActive(i)) activeNumaCount++;
     if (activeNumaCount == 0) JAFFAR_THROW_LOGIC("No NUMA domain has a worker thread. This must be a bug in Jaffar\n");
+
     const size_t stateDbSizePerNUMA = (_maxSizeMb * 1024 * 1024) / activeNumaCount;
+
     _maxSizePerNuma.assign(_numaCount, 0);
     for (int i = 0; i < _numaCount; i++)
       if (isNumaDomainActive(i)) _maxSizePerNuma[i] = stateDbSizePerNUMA;
 
-    // Getting maximum number of states for each NUMA domain
+    // Getting maximum number of states for each NUMA domain (hot padded slot + cold history slot)
     _maxStatesPerNuma.assign(_numaCount, 0);
     _currentStatesPerNuma.assign(_numaCount, 0);
-    // The per-state memory footprint is the padded hot slot plus its cold history slot, so the budget
-    // covers both slabs and the state count stays ~unchanged versus storing them together.
     for (int i = 0; i < _numaCount; i++)
       if (isNumaDomainActive(i)) _maxStatesPerNuma[i] = std::max(_maxSizePerNuma[i] / (_stateSize + _histSize), 1ul);
 
     // Checking that each domain's free memory holds its slabs plus the per-slot queue structures
-    // allocated on it (the next-state sort buffer and the current-state buffer)
+    // allocated on it (the next-state sort/scratch buffers and the current-state buffer)
     for (int i = 0; i < _numaCount; i++)
     {
       if (_maxStatesPerNuma[i] == 0) continue;
       long long freeMemory = 0;
       numa_node_size64(i, &freeMemory);
-      const size_t required = _maxSizePerNuma[i] + _maxStatesPerNuma[i] * (sizeof(nextEntry_t) + sizeof(void*));
+      const size_t required = _maxSizePerNuma[i] + _maxStatesPerNuma[i] * (2 * sizeof(nextEntry_t) + sizeof(void*));
       if (required > (size_t)freeMemory) JAFFAR_THROW_RUNTIME("The requested memory (%lu) for NUMA domain %d exceeds its available free space (%lld)\n", required, i, freeMemory);
     }
 
@@ -204,43 +171,137 @@ public:
       _maxStates += _maxStatesPerNuma[i];
     }
 
-    // Allocating state databases in the correponding NUMA domains
-    _numaCurrentStateQueues.assign(_numaCount, nullptr);
-    // The current-state queue is a DrainBuffer: it is filled single-threaded in advanceStep() and
-    // then drained concurrently from both ends by the workers, never both at once (the step barrier
-    // separates the phases). Its capacity is the NUMA domain's full state count -- it can never hold
-    // more current states than that. Its claim counters are 32-bit, and the free-slot queue (atomic_queue's
-    // AtomicQueueB, which rounds its capacity up to a power of two and compares it as a signed 32-bit
-    // value) only works up to 2^30 elements, so guard the count.
+    // DrainBuffer uses 32-bit claim counters and atomicQueue_t rounds capacity to a power of two <= 2^30
     constexpr size_t maxStatesPerNumaLimit = 1ul << 30;
     for (int i = 0; i < _numaCount; i++)
       if (_maxStatesPerNuma[i] > maxStatesPerNumaLimit)
         JAFFAR_THROW_RUNTIME("State count per NUMA domain (%lu) exceeds the free-slot queue limit (%lu). Reduce 'Max Size (Mb)' or use larger states\n", _maxStatesPerNuma[i],
                              maxStatesPerNumaLimit);
 
-    JAFFAR_PARALLEL
+    // Build queue shard topology: use LLC shards when initialized by initializeNUMA(), else fall back to 1 shard per active NUMA domain.
+    _myQueueShard.assign(_threadCount, 0);
+    _domainShards.assign(_numaCount, {});
+    const bool hasLlcTopo = (_threadLlcDomain.size() == (size_t)_threadCount && _llcToNumaDomain.size() == (size_t)_llcCount &&
+                             _llcPreferenceMatrix.size() == (size_t)_llcCount && _llcCount > 1);
+    if (hasLlcTopo)
     {
-      if ((ssize_t)jaffarCommon::parallel::getThreadId() == _numaDelegateThreadId[_preferredNumaDomain])
+      _shardCount = _llcCount;
+      _shardToNuma.resize(_shardCount);
+      for (int s = 0; s < _shardCount; s++)
       {
-        auto* currentQueue = new jaffarCommon::concurrent::DrainBuffer<void*>();
-        currentQueue->reserve(_maxStatesPerNuma[_preferredNumaDomain]);
-        _numaCurrentStateQueues[_preferredNumaDomain] = currentQueue;
+        const int d     = _llcToNumaDomain[s];
+        _shardToNuma[s] = d;
+        _domainShards[d].push_back(s);
+      }
+      for (int t = 0; t < _threadCount; t++) _myQueueShard[t] = _threadLlcDomain[t];
+      _shardPreferenceMatrix = _llcPreferenceMatrix;
+    }
+    else
+    {
+      std::vector<int> domainToShard(_numaCount, -1);
+      for (int d = 0; d < _numaCount; d++)
+        if (_maxStatesPerNuma[d] > 0)
+        {
+          const int s      = (int)_shardToNuma.size();
+          domainToShard[d] = s;
+          _shardToNuma.push_back(d);
+          _domainShards[d].push_back(s);
+        }
+      _shardCount = (int)_shardToNuma.size();
+      JAFFAR_PARALLEL
+      {
+        const int t = jaffarCommon::parallel::getThreadId();
+        if (t < _threadCount) _myQueueShard[t] = domainToShard[_preferredNumaDomain] >= 0 ? domainToShard[_preferredNumaDomain] : 0;
+      }
+      _shardPreferenceMatrix.assign(_shardCount, std::vector<size_t>());
+      for (int s = 0; s < _shardCount; s++)
+      {
+        const int d = _shardToNuma[s];
+        for (const size_t dstD : _numaPreferenceMatrix[d])
+          if (domainToShard[dstD] >= 0) _shardPreferenceMatrix[s].push_back((size_t)domainToShard[dstD]);
       }
     }
 
-    // Per-thread next-state buffers (empty; they grow on demand and keep their capacity across steps)
+    // Clamp shards per domain when a tiny test DB has fewer slots than shards
+    for (int d = 0; d < _numaCount; d++)
+    {
+      if (_domainShards[d].size() > 1 && _maxStatesPerNuma[d] < _domainShards[d].size())
+      {
+        const int primaryShard = _domainShards[d][0];
+        for (int t = 0; t < _threadCount; t++)
+          if (_shardToNuma[_myQueueShard[t]] == d) _myQueueShard[t] = primaryShard;
+        _domainShards[d].resize(1);
+      }
+    }
+
+    _shardDelegateThreadId.assign(_shardCount, -1);
+    for (int t = 0; t < _threadCount; t++)
+    {
+      const int s = _myQueueShard[t];
+      if (_shardDelegateThreadId[s] == -1) _shardDelegateThreadId[s] = t;
+    }
+
+    // Determine contiguous slot ranges [startSlot, endSlot) owned by each shard inside its domain's slab
+    _shardStartSlot.assign(_shardCount, 0);
+    _shardEndSlot.assign(_shardCount, 0);
+    _domainShardStep.assign(_numaCount, 1);
+    for (int d = 0; d < _numaCount; d++)
+    {
+      const auto& dShards = _domainShards[d];
+      if (dShards.empty()) continue;
+      const size_t K    = dShards.size();
+      const size_t N    = _maxStatesPerNuma[d];
+      const size_t step = (N + K - 1) / K;
+      _domainShardStep[d] = std::max<size_t>(step, 1);
+      for (size_t k = 0; k < K; k++)
+      {
+        const int    s     = dShards[k];
+        const size_t st    = std::min(k * step, N);
+        const size_t en    = std::min((k + 1) * step, N);
+        _shardStartSlot[s] = st;
+        _shardEndSlot[s]   = en;
+      }
+    }
+
+    // Allocate current-state DrainBuffers (one per active shard) on each shard's delegate thread
+    _shardCurrentStateQueues.assign(_shardCount, nullptr);
+    JAFFAR_PARALLEL
+    {
+      const ssize_t tid = (ssize_t)jaffarCommon::parallel::getThreadId();
+      if (tid < (ssize_t)_threadCount)
+      {
+        const int s = _myQueueShard[tid];
+        if (tid == _shardDelegateThreadId[s] && _shardEndSlot[s] > _shardStartSlot[s])
+        {
+          const int    d   = _shardToNuma[s];
+          const size_t K   = _domainShards[d].size();
+          const size_t cap = (_maxStatesPerNuma[d] + K - 1) / K + 1;
+          auto*        q   = new jaffarCommon::concurrent::DrainBuffer<void*>();
+          q->reserve(cap);
+          _shardCurrentStateQueues[s] = q;
+        }
+      }
+    }
+
+    // Per-thread next-state buffers and persistent advanceStep scratch
     _nextBuffers.clear();
     _nextBuffers.resize(_threadCount);
+    _threadDomainOffset.assign((size_t)_threadCount * (size_t)_numaCount, 0);
+    _threadAtLevel.assign((size_t)_threadCount, 0);
+    _domainCount.assign((size_t)_numaCount, 0);
+    _domainOrDiff.assign((size_t)_numaCount, 0);
+    _radixHist.assign((size_t)_threadCount * RADIX_STRIDE, 0);
 
-    // Per-domain sort buffers for advanceStep(): a domain can never hold more next states than slots,
-    // so its buffer is sized to the domain's slot count. Allocated on the domain's node (faulted in below,
-    // with the slabs). Only domains with a delegate thread ever hold slots in use.
+    // Per-domain sort and radix-scratch buffers on each domain's node
     _numaSortBuffers.assign(_numaCount, nullptr);
+    _numaSortScratch.assign(_numaCount, nullptr);
     for (int i = 0; i < _numaCount; i++)
-      if (_numaCurrentStateQueues[i] != nullptr)
+      if (_maxStatesPerNuma[i] > 0)
       {
         _numaSortBuffers[i] = (nextEntry_t*)numa_alloc_onnode(_maxStatesPerNuma[i] * sizeof(nextEntry_t), i);
-        if (_numaSortBuffers[i] == nullptr) JAFFAR_THROW_RUNTIME("Error trying to allocate the next-state sort buffer for numa domain %d\n", i);
+        _numaSortScratch[i] = (nextEntry_t*)numa_alloc_onnode(_maxStatesPerNuma[i] * sizeof(nextEntry_t), i);
+        if (_numaSortBuffers[i] == nullptr || _numaSortScratch[i] == nullptr)
+          JAFFAR_THROW_RUNTIME("Error trying to allocate the next-state sort buffers for numa domain %d\n", i);
       }
 
     // Getting number of bytes to reserve for each NUMA domain
@@ -253,7 +314,7 @@ public:
       if (_maxStatesPerNuma[i] > 0) _singleSlabDomain = (_singleSlabDomain == -1) ? i : -2;
     if (_singleSlabDomain < 0) _singleSlabDomain = -1;
 
-    // Creating internal buffers, one per NUMA domain with worker threads (null for the others)
+    // Allocating state data blocks
     _internalBuffersStart.assign(_numaCount, nullptr);
     _internalBuffersEnd.assign(_numaCount, nullptr);
     for (int i = 0; i < _numaCount; i++)
@@ -264,10 +325,7 @@ public:
       _internalBuffersEnd[i] = &_internalBuffersStart[i][_allocableBytesPerNuma[i]];
     }
 
-    // Creating the parallel history (cold) slabs, one per NUMA domain, on the same node. Mirrors the
-    // state-slab grid: the cold slot for state index i is at _histBuffersStart[numa] + i*_histSize.
-    // _histSize is 0 for the "None" strategy (no path stored, and the step counter is now runner-owned, not
-    // per-state): there is no cold slab to allocate, and all cold-slot ops are no-ops over 0 bytes.
+    // Allocating parallel cold (history) slabs on the same NUMA nodes
     _histBuffersStart.assign(_numaCount, nullptr);
     if (_histSize > 0)
       for (int i = 0; i < _numaCount; i++)
@@ -277,67 +335,75 @@ public:
         if (_histBuffersStart[i] == NULL) JAFFAR_THROW_RUNTIME("Error trying to allocate history slab for numa domain %d\n", i);
       }
 
-    // Getting system's page size (typically 4K but it may change in the future)
+    // Initializing slabs and sort buffers (first-touch page faulting in parallel)
     const size_t pageSize = sysconf(_SC_PAGESIZE);
 
-    // Initializing the internal buffers (touch one byte per page to fault them in on the owning node)
     for (int numaNodeIdx = 0; numaNodeIdx < _numaCount; numaNodeIdx++) JAFFAR_PARALLEL_FOR
     for (size_t i = 0; i < _allocableBytesPerNuma[numaNodeIdx]; i += pageSize) _internalBuffersStart[numaNodeIdx][i] = 1;
 
-    // Likewise fault in the history slabs (one byte per page).
     for (int numaNodeIdx = 0; numaNodeIdx < _numaCount; numaNodeIdx++) JAFFAR_PARALLEL_FOR
     for (size_t i = 0; i < _maxStatesPerNuma[numaNodeIdx] * _histSize; i += pageSize) _histBuffersStart[numaNodeIdx][i] = 1;
 
-    // And the sort buffers, so they are resident (and checked against the node's free memory above) from
-    // the start instead of being faulted in when the database first fills up.
     for (int numaNodeIdx = 0; numaNodeIdx < _numaCount; numaNodeIdx++)
       if (_numaSortBuffers[numaNodeIdx] != nullptr)
       {
-        auto* const bytes = (uint8_t*)_numaSortBuffers[numaNodeIdx];
+        auto* const b1 = (uint8_t*)_numaSortBuffers[numaNodeIdx];
+        auto* const b2 = (uint8_t*)_numaSortScratch[numaNodeIdx];
         JAFFAR_PARALLEL_FOR
-        for (size_t i = 0; i < _maxStatesPerNuma[numaNodeIdx] * sizeof(nextEntry_t); i += pageSize) bytes[i] = 0;
+        for (size_t i = 0; i < _maxStatesPerNuma[numaNodeIdx] * sizeof(nextEntry_t); i += pageSize)
+        {
+          b1[i] = 0;
+          b2[i] = 0;
+        }
       }
 
-    // Let the input-history strategy initialize each fresh cold slot (e.g. the trie marks its node id as
-    // empty so a recycled slot is never mistaken for holding a node). No-op for raw/none. Skipped entirely
-    // when there is no cold slab (_histSize == 0, the "None" strategy).
+    // Initialize every cold history slot (e.g. "empty" marker) in parallel
     if (_histSize > 0)
       for (int numaNodeIdx = 0; numaNodeIdx < _numaCount; numaNodeIdx++) JAFFAR_PARALLEL_FOR
     for (size_t s = 0; s < _maxStatesPerNuma[numaNodeIdx]; s++) _ih->initColdSlot(&_histBuffersStart[numaNodeIdx][s * _histSize]);
 
-    // Adding the state pointers to the free state queues
-    _freeStateQueues.resize(_numaCount);
+    // Build per-shard free-slot queues in parallel across shard delegates
+    _freeStateQueues.resize(_shardCount);
     std::atomic<size_t> rejectedSlots{0};
     JAFFAR_PARALLEL
     {
-      if ((ssize_t)jaffarCommon::parallel::getThreadId() == _numaDelegateThreadId[_preferredNumaDomain])
+      const ssize_t tid = (ssize_t)jaffarCommon::parallel::getThreadId();
+      if (tid < (ssize_t)_threadCount)
       {
-        _freeStateQueues[_preferredNumaDomain] = std::make_unique<jaffarCommon::concurrent::atomicQueue_t<void*>>(_maxStatesPerNuma[_preferredNumaDomain]);
-        for (size_t i = 0; i < _maxStatesPerNuma[_preferredNumaDomain]; i++)
-          if (_freeStateQueues[_preferredNumaDomain]->try_push((void*)&_internalBuffersStart[_preferredNumaDomain][i * _stateSize]) == false) rejectedSlots++;
+        const int s = _myQueueShard[tid];
+        if (tid == _shardDelegateThreadId[s] && _shardEndSlot[s] > _shardStartSlot[s])
+        {
+          const int    d      = _shardToNuma[s];
+          const size_t st     = _shardStartSlot[s];
+          const size_t en     = _shardEndSlot[s];
+          const size_t count  = en - st;
+          _freeStateQueues[s] = std::make_unique<jaffarCommon::concurrent::atomicQueue_t<void*>>(count);
+          for (size_t idx = st; idx < en; idx++)
+            if (_freeStateQueues[s]->try_push((void*)&_internalBuffersStart[d][idx * _stateSize]) == false) rejectedSlots++;
+        }
       }
     }
     if (rejectedSlots > 0) JAFFAR_THROW_RUNTIME("The free-slot queues rejected %lu state slots. This must be a bug in Jaffar\n", rejectedSlots.load());
   }
 
   /**
-   * @brief Serializes the runner's state (raw, uncompressed) into the given slot.
-   * @param r        The runner whose state is serialized.
-   * @param statePtr Destination slot the state is written into.
-   * @return The number of bytes written.
+   * @brief Serializes the runner's full state (hot data + full bit-packed input history) into a standalone buffer.
+   * @param r Runner to read the state from.
+   * @param statePtr Destination buffer of at least @ref getFullStateSize() bytes.
+   * @return Total number of bytes written.
    */
   __INLINE__ size_t saveStateFromRunner(Runner& r, void* statePtr)
   {
-    // Full, self-contained serialization ([hot][history]) into a standalone buffer (NOT a slab slot):
-    // used for the best/worst/win/manual snapshots kept outside the NUMA slabs, which have no cold mirror.
     jaffarCommon::serializer::Contiguous s(statePtr, _fullStateSizeBytes);
     r.serializeState(s);
     return s.getOutputSize();
   }
 
   /**
-   * @brief Serializes the runner into a state-database slab slot: hot state into the slot, path (input
-   * history + step counter) into the parallel cold slot. Use only with slab-slot pointers.
+   * @brief Serializes the runner into a state-database slab slot (hot state here, cold history in the mirror slab).
+   * @param r Runner to serialize from.
+   * @param statePtr Destination slot in one of the hot state slabs.
+   * @return Number of hot-state bytes written.
    */
   __INLINE__ size_t saveStateToSlot(Runner& r, void* statePtr)
   {
@@ -349,17 +415,13 @@ public:
   }
 
   /**
-   * @brief Gathers a slab slot's hot state and its cold history mirror into a contiguous full-state
-   * buffer ([hot][history], matching @ref saveStateFromRunner's layout). Used to snapshot the best/worst
-   * state out of the slabs into standalone storage that @ref loadStateIntoRunner can later restore.
-   * @param slotPtr   The slab slot.
-   * @param buffer    The destination buffer (@ref getFullStateSize bytes).
-   * @param stepCount The state's depth in inputs (its path length).
+   * @brief Gathers a slab slot's hot state and its cold history mirror into a standalone full-state buffer.
+   * @param slotPtr Source slot inside a state-DB slab.
+   * @param buffer Destination buffer of at least @ref getFullStateSize() bytes.
+   * @param stepCount Number of engine steps recorded in the slot's history.
    */
   __INLINE__ void captureSlotToBuffer(const void* slotPtr, void* buffer, const size_t stepCount)
   {
-    // Hot state copies verbatim; the input-history strategy converts its cold slot into the buffer's
-    // self-contained full history region (raw/none: copy; trie: reconstruct the path from its node id).
     memcpy(buffer, slotPtr, _stateSizeRaw);
     _ih->captureColdToFull(getHistoryPtr(const_cast<void*>(slotPtr)), (uint8_t*)buffer + _stateSizeRaw, stepCount);
   }
@@ -368,105 +430,81 @@ public:
   __INLINE__ size_t getFullStateSize() const { return _fullStateSizeBytes; }
 
   /**
-   * @brief Serializes the runner's state into the given slot and appends it to the calling thread's
-   *        next-state buffer.
-   * @param reward   The reward used to order the state at the next @ref advanceStep.
-   * @param r        The runner whose state is serialized.
-   * @param statePtr The slot to serialize into and insert; determines the target NUMA domain.
-   * @param threadId The calling thread's dense OpenMP id (selects its private next-state buffer).
-   * @param checkpointLevel The state's checkpoint level (counted by @ref advanceStep for the engine's
-   *        checkpoint cohort guard; saturates at 65535).
-   * @return true if the state was serialized and inserted; false if serialization threw a runtime error.
-   * @throws A runtime error if @p statePtr is null (interpreted as having run out of free states).
+   * @brief Serializes the runner's state into the given slot and appends it to the calling thread's next-state buffer.
+   * @param reward Priority reward assigned to the state (higher is explored first; NaNs map to -inf).
+   * @param r Runner whose current state will be serialized.
+   * @param statePtr Pre-allocated destination slot inside a NUMA state slab.
+   * @param threadId Calling worker's dense OpenMP thread id.
+   * @param checkpointLevel Current checkpoint level associated with the state.
+   * @return True if serialization succeeded and the entry was queued; false if the state did not fit.
    *
-   * @details Appends {reward, owning NUMA domain, checkpoint level, statePtr} to the thread's own
-   * buffer: no lock, no shared structure. A NaN reward is stored as -infinity so the ordering stays a strict weak order.
-   * Once the buffer has been turned into a min-heap in this step (see @ref evictWorseNextState), the
-   * heap property is maintained on every append.
+   * @details Once the buffer has been turned into a min-heap in this step (see @ref evictWorseNextState),
+   * the heap property is maintained on every append.
    */
   __INLINE__ bool pushState(const float reward, Runner& r, void* statePtr, const size_t threadId, const size_t checkpointLevel)
   {
-    // Check that we got a free state (we did not overflow state memory)
     if (statePtr == nullptr) JAFFAR_THROW_RUNTIME("Provided a null state -- probably ran out of free states\n");
 
-    // Encoding internal runner state into the state pointer (slab slot: hot into slot, path into cold slab)
     try
     {
-      // Getting state from the runner
       saveStateToSlot(r, statePtr);
     }
     catch (const std::runtime_error& x)
     {
-      // If failed return false
       return false;
     }
 
-    // Appending the new state to this thread's private next-state buffer
     auto&      nb    = _nextBuffers[threadId];
     const auto level = (uint16_t)std::min(checkpointLevel, (size_t)std::numeric_limits<uint16_t>::max());
     nb.entries.push_back({sanitizeReward(reward), (uint16_t)getStateNumaDomain(statePtr), level, statePtr});
     if (nb.isHeap) std::push_heap(nb.entries.begin(), nb.entries.end(), isBetterEntry);
 
-    // If succeeded, return true
     return true;
   }
 
   /**
-   * @brief Frees the slot of the worst state in the calling thread's next-state buffer, if that state
-   *        is worse than a new state of reward @p reward, so the new state can take its place.
-   * @param reward   The reward of the new state that found no free slot.
-   * @param threadId The calling thread's dense OpenMP id (selects its private next-state buffer).
-   * @return The freed slot (its input-history resources already released), or nullptr if the buffer
-   *         is empty or holds no state strictly worse than the new one.
-   *
-   * @details This is the last resort of a worker once no slot is free and no unexpanded state of the
-   * current step is left to steal: instead of dropping a better new state, it replaces its own worst
-   * one, so the database keeps (approximately, per worker) the best states produced in the step. The
-   * buffer is turned into a min-heap (worst first) on the first call of the step; later appends keep
-   * the heap property (see @ref pushState) until @ref advanceStep empties the buffer.
+   * @brief Frees the slot of the worst state in the calling thread's next-state buffer if strictly worse than @p reward.
+   * @param reward Reward of the incoming state looking for a slot.
+   * @param threadId Calling worker's dense OpenMP thread id.
+   * @return The reclaimed slot pointer, or nullptr if the buffer is empty or its worst state is at least as good.
    */
   __INLINE__ void* evictWorseNextState(const float reward, const size_t threadId)
   {
     auto& nb = _nextBuffers[threadId];
     if (nb.entries.empty()) return nullptr;
 
-    // First eviction attempt of the step: heapify (O(n) once); from now on appends are push_heap
     if (nb.isHeap == false)
     {
       std::make_heap(nb.entries.begin(), nb.entries.end(), isBetterEntry);
       nb.isHeap = true;
     }
 
-    // The heap's front is this thread's worst next state; replace it only by a strictly better one
     if ((sanitizeReward(reward) > nb.entries.front().reward) == false) return nullptr;
     std::pop_heap(nb.entries.begin(), nb.entries.end(), isBetterEntry);
     void* const slot = nb.entries.back().statePtr;
     nb.entries.pop_back();
 
-    // The evicted state's path resources go (the trie releases its node); the slot is then rewritten
     _ih->releaseColdSlot(getHistoryPtr(slot), threadId);
     _statCounters[threadId].nextStateReplaced++;
     return slot;
   }
 
   /**
-   * @brief Deserializes a stored state (raw, uncompressed) from a slot into the runner.
-   * @param r        The runner the state is loaded into.
-   * @param statePtr The slot the state is read from.
+   * @brief Deserializes a standalone full state into the runner.
+   * @param r Target runner.
+   * @param statePtr Source buffer containing `[hot][full bit-packed history]`.
    */
   __INLINE__ void loadStateIntoRunner(Runner& r, const void* statePtr)
   {
-    // Full, self-contained deserialization ([hot][history]) from a standalone buffer (NOT a slab slot).
     jaffarCommon::deserializer::Contiguous d(statePtr, _fullStateSizeBytes);
     r.deserializeState(d);
   }
 
   /**
-   * @brief Deserializes a state-database slab slot into the runner: hot state from the slot, path from
-   * the parallel cold slot. Use only with slab-slot pointers.
-   * @param r              The runner the state is loaded into.
-   * @param statePtr       The slot the state is read from.
-   * @param runRuleActions Whether the game re-runs its satisfied rules' actions (see Game::deserializeState).
+   * @brief Deserializes a state-database slab slot into the runner.
+   * @param r Target runner.
+   * @param statePtr Source hot-state slot inside a state-DB slab.
+   * @param runRuleActions Whether to execute rule actions after restoring the hot state.
    */
   __INLINE__ void loadStateFromSlot(Runner& r, const void* statePtr, const bool runRuleActions = true)
   {
@@ -478,17 +516,11 @@ public:
 
   /**
    * @brief Logs database occupancy, sizing, per-NUMA-domain figures, and reduced statistics counters.
-   *
-   * @details Logs current vs. maximum state counts and sizes, raw and padded per-state sizes, and the
-   * first and last NUMA domains' state counts and sizes. Reduces the per-thread statistics counters
-   * into totals and logs database-pop NUMA locality rates, free-slot cache hit/absorb counts, free-state
-   * acquisition rates (including state stealing), and the average NUMA distance per access.
    */
-  // Function to print relevant information
   __INLINE__ void printInfo() const
   {
     const size_t currentStateCount = getStateCount();
-    const size_t currentStateBytes = currentStateCount * (_stateSize + _histSize); // hot slab + cold history slab
+    const size_t currentStateBytes = currentStateCount * (_stateSize + _histSize);
 
     jaffarCommon::logger::log("[J+]  + Current State Count:                      %lu (%f Mstates) /  %lu (%f Mstates) Max / %5.2f%% Full\n", currentStateCount,
                               (double)currentStateCount * 1.0e-6, _maxStates, (double)_maxStates * 1.0e-6, 100.0 * (double)currentStateCount / std::max(1.0, (double)_maxStates));
@@ -497,24 +529,22 @@ public:
     jaffarCommon::logger::log("[J+]  + State Size Raw:                           %lu bytes (hot %lu + cold/history %lu)\n", _stateSizeRaw + _histSize, _stateSizeRaw, _histSize);
     jaffarCommon::logger::log("[J+]  + State Size in DB:                         %lu bytes (hot %lu + %lu padding to %u, cold %lu)\n", _stateSize + _histSize, _stateSize,
                               _stateSizePadding, _JAFFAR_STATE_PADDING_BYTES, _histSize);
-    const size_t historyMem = _ih->getApproxMemoryBytes(); // shared-structure memory (e.g. the trie); 0 for raw/none
+    const size_t historyMem = _ih->getApproxMemoryBytes();
     if (historyMem > 0)
     {
       const double MB        = 1024.0 * 1024.0;
-      const double sharedMb  = historyMem / MB;                                                        // shared structure (trie nodes)
-      const double coldMb    = currentStateCount * (double)_histSize / MB;                             // per-state cold slot (node id)
-      const double bitpackMb = currentStateCount * (double)(_fullStateSizeBytes - _stateSizeRaw) / MB; // raw bit-packed equivalent
+      const double sharedMb  = historyMem / MB;
+      const double coldMb    = currentStateCount * (double)_histSize / MB;
+      const double bitpackMb = currentStateCount * (double)(_fullStateSizeBytes - _stateSizeRaw) / MB;
       jaffarCommon::logger::log("[J+]  + Input History (shared):                   %.1f Mb shared + %.1f Mb cold slots = %.1f Mb total (raw would be %.1f Mb)\n", sharedMb, coldMb,
                                 sharedMb + coldMb, bitpackMb);
     }
 
-    // Only print the first and the last
     for (int i = 0; i < _numaCount; i++)
       if (i == 0 || i == _numaCount - 1)
         jaffarCommon::logger::log("[J+]  + NUMA Domain %3d                States: %lu (Max: %lu), Size: %.3f Mb (%.6f Gb)\n", i, _currentStatesPerNuma[i], _maxStatesPerNuma[i],
                                   (double)_maxSizePerNuma[i] / (1024.0 * 1024.0), (double)_maxSizePerNuma[i] / (1024.0 * 1024.0 * 1024.0));
 
-    // Reducing the per-thread statistics counters into totals (off the hot path, only when printing)
     size_t localDatabaseState = 0, nonLocalDatabaseState = 0, databaseStateNotFound = 0;
     size_t localFreeState = 0, nonLocalFreeState = 0, stealingFreeState = 0, freeStateNotFound = 0;
     size_t distanceAccumulator = 0;
@@ -543,16 +573,12 @@ public:
     jaffarCommon::logger::log("[J+]  + Numa No DB State Found Rate:              %5.3f%%\n",
                               100.0 * (double)databaseStateNotFound / std::max(1.0, (double)totalDatabaseStatesRequested));
 
-    // Thread-local free-slot cache effectiveness: fraction of all getFreeState / returnFreeState
-    // calls served locally (and thus kept off the shared free-state queue).
-    const size_t totalGets    = freeStateCacheHit + nonLocalFreeState + localFreeState + stealingFreeState + freeStateNotFound;
-    const size_t totalReturns = freeStateCacheReturn + /* shared-queue spills are not separately counted */ 0;
+    const size_t totalGets = freeStateCacheHit + nonLocalFreeState + localFreeState + stealingFreeState + freeStateNotFound;
     jaffarCommon::logger::log("[J+] + Free-Slot Cache:\n");
     jaffarCommon::logger::log("[J+]  + Get Cache Hit Rate:                       %5.3f%% (%lu hits)\n",
                               totalGets == 0 ? 0.0 : 100.0 * (double)freeStateCacheHit / (double)totalGets, freeStateCacheHit);
     jaffarCommon::logger::log("[J+]  + Return Cache Absorb Count:                %lu\n", freeStateCacheReturn);
     jaffarCommon::logger::log("[J+]  + Next States Replaced By Better Ones:      %lu\n", nextStateReplaced);
-    (void)totalReturns;
 
     size_t totalFreeStatesRequested = nonLocalFreeState + localFreeState + freeStateNotFound + stealingFreeState;
     jaffarCommon::logger::log("[J+] + Get Free State Rates (shared-queue only):\n");
@@ -568,27 +594,16 @@ public:
 
   /**
    * @brief Obtains a free state slot for the calling thread to write a new state into.
-   * @param threadId The calling thread's dense OpenMP id, used to index its cache and statistics counters.
-   * @return A pointer to a free slot, or nullptr if none could be obtained (the state is then discarded).
+   * @param threadId Calling worker's dense OpenMP thread id.
+   * @return Pointer to an available state slot, or nullptr if both free queues and stealable current queues are empty.
    *
-   * @details First serves from this thread's free-slot cache (LIFO) when non-empty. Otherwise it
-   * scans NUMA domains in this thread's preference order and tries to pop from each domain's
-   * free-state queue. If all free-state queues are empty, it scans again and steals from the back
-   * (worst states) of the first non-empty current-state queue: up to @ref STEAL_BATCH_SIZE unexpanded
-   * states in one claim, whose input-history resources are released; the first slot is returned and
-   * the rest go to this thread's (then empty) free-slot cache, so the contended claim word is touched
-   * once per batch instead of once per slot. Updates the thread's NUMA-distance and
-   * locality/stealing statistics on success.
+   * @details Serves LIFO from the calling thread's private free-slot cache first, then scans sharded
+   * free-state queues in shard preference order, and finally steals up to @ref STEAL_BATCH_SIZE worst
+   * states from the back of the first non-empty current-state shard.
    */
   __INLINE__ void* getFreeState(const size_t threadId)
   {
-    auto& sc = _statCounters[threadId];
-
-    // First, try this thread's own free-slot cache (a "magazine"). A slot this worker freed earlier
-    // is served straight back to it with no shared-queue atomic and no NUMA lookup -- and it is the
-    // hottest, most NUMA-local memory available (LIFO). This recycling is where the win comes from:
-    // a worker frees ~1 slot and requests several per base state, so each free typically satisfies a
-    // subsequent request locally, removing it from both the get and the return shared-queue traffic.
+    auto& sc    = _statCounters[threadId];
     auto& cache = _freeStateCache[threadId];
     if (cache.count > 0)
     {
@@ -596,22 +611,18 @@ public:
       return cache.slots[--cache.count];
     }
 
-    // Storage for the new free state space
+    const auto& pref     = _shardPreferenceMatrix[_myQueueShard[threadId]];
+    const int   prefNuma = _preferredNumaDomain;
+
     void* stateSpace;
-
-    // Trying to get free space for a new state
-    for (size_t i = 0; i < (size_t)_numaCount; i++)
+    for (const size_t s : pref)
     {
-      const auto numaIdx = _numaPreferenceMatrix[_preferredNumaDomain][i];
-      // Skip NUMA domains with no worker thread: their queues are never allocated (see initialize()).
-      if (_freeStateQueues[numaIdx] == nullptr) continue;
-      bool success = _freeStateQueues[numaIdx]->try_pop(stateSpace);
-
-      // If successful, return the pointer immediately
-      if (success == true)
+      if (_freeStateQueues[s] == nullptr) continue;
+      if (_freeStateQueues[s]->try_pop(stateSpace))
       {
-        sc.distanceAccumulator += _numaDistanceMatrix[_preferredNumaDomain][numaIdx];
-        if (numaIdx == (size_t)_preferredNumaDomain)
+        const int numaIdx = _shardToNuma[s];
+        sc.distanceAccumulator += _numaDistanceMatrix[prefNuma][numaIdx];
+        if (numaIdx == prefNuma)
           sc.localFreeState++;
         else
           sc.nonLocalFreeState++;
@@ -619,103 +630,102 @@ public:
       }
     }
 
-    // If failed, then try to get it from the back of my numa-specific queues. Looking for the worst state possible
-
-    // Trying to get free space for a new state
-    for (size_t i = 0; i < (size_t)_numaCount; i++)
+    for (const size_t s : pref)
     {
-      const auto numaIdx = _numaPreferenceMatrix[_preferredNumaDomain][i];
-      if (_numaCurrentStateQueues[numaIdx] == nullptr) continue;
+      if (_shardCurrentStateQueues[s] == nullptr) continue;
       void*        stolen[STEAL_BATCH_SIZE];
-      const size_t stolenCount = _numaCurrentStateQueues[numaIdx]->pop_back_get_batch(stolen, STEAL_BATCH_SIZE);
-
-      // If successful, return the first slot and keep the rest in this thread's cache
+      const size_t stolenCount = _shardCurrentStateQueues[s]->pop_back_get_batch(stolen, STEAL_BATCH_SIZE);
       if (stolenCount > 0)
       {
-        // The stolen states are discarded unexpanded: release their input-history resources (the trie
-        // frees their path nodes), exactly as returnFreeState does for an expanded base state.
+        const int numaIdx = _shardToNuma[s];
         for (size_t j = 0; j < stolenCount; j++) _ih->releaseColdSlot(getHistoryPtr(stolen[j]), threadId);
         for (size_t j = 1; j < stolenCount; j++) cache.slots[cache.count++] = stolen[j];
-        sc.distanceAccumulator += _numaDistanceMatrix[_preferredNumaDomain][numaIdx] * stolenCount;
+        sc.distanceAccumulator += _numaDistanceMatrix[prefNuma][numaIdx] * stolenCount;
         sc.stealingFreeState += stolenCount;
         return stolen[0];
       }
     }
 
-    // Otherwise, return a null pointer. The state will be discarded
     sc.freeStateNotFound++;
     return nullptr;
   }
 
   /**
    * @brief Finds the NUMA domain whose slab contains the given state slot.
-   * @param statePtr The state slot to locate.
-   * @return The index of the owning NUMA domain.
-   * @throws A runtime error if the pointer does not fall within any domain's slab.
+   * @param statePtr Pointer to a slot allocated by this database.
+   * @return Zero-based NUMA domain index containing @p statePtr.
    */
-  __INLINE__ int getStateNumaDomain(void* const statePtr)
+  __INLINE__ int getStateNumaDomain(void* const statePtr) const
   {
-    // With a single domain holding slots (all threads on one node, or a single node) there is nothing to search
     if (_singleSlabDomain >= 0) return _singleSlabDomain;
 
     for (int i = 0; i < _numaCount; i++)
       if (isStateInNumaDomain(statePtr, i)) return i;
 
-    // Check for error
     JAFFAR_THROW_RUNTIME("Did not find the corresponding numa domain for the provided state pointer. This must be a bug in Jaffar\n");
   }
 
   /**
-   * @brief Returns the cold history slot mirroring the given hot state slot (same NUMA domain + index).
-   * @param statePtr A hot state-slab slot pointer.
-   * @return Pointer into the parallel history slab for the same slot index.
-   * @details The hot slabs are fixed grids of @ref _stateSize slots, so the slot index is plain pointer
-   * arithmetic and the cold slab is addressed at the same index with @ref _histSize stride.
+   * @brief Returns the slot index of @p statePtr within NUMA domain @p numa's slab using magic-reciprocal multiplication.
+   * @param statePtr Slot pointer known to reside in @p numa's slab.
+   * @param numa NUMA domain index returned by @ref getStateNumaDomain.
+   * @return Zero-based slot index inside `_internalBuffersStart[numa]`.
    */
-  __INLINE__ void* getHistoryPtr(const void* const statePtr)
+  __INLINE__ size_t getSlotIndex(const void* const statePtr, const int numa) const
   {
-    // No cold slab (the "None" history): nothing to point at (all cold-slot operations are no-ops then)
+    const size_t diff = (size_t)((const uint8_t*)statePtr - _internalBuffersStart[numa]);
+    if (_stateSize <= 1) return diff;
+    return (size_t)(((__uint128_t)diff * _stateSizeInvMult) >> _stateSizeInvShift);
+  }
+
+  /**
+   * @brief Returns the cold history slot mirroring the given hot state slot.
+   * @param statePtr Hot-state slot pointer, or unused if `_histSize == 0`.
+   * @return Pointer to the corresponding cold history slot, or nullptr when cold history is disabled.
+   */
+  __INLINE__ void* getHistoryPtr(const void* const statePtr) const
+  {
     if (_histSize == 0) return nullptr;
     const int    numa = getStateNumaDomain(const_cast<void*>(statePtr));
-    const size_t idx  = ((const uint8_t*)statePtr - _internalBuffersStart[numa]) / _stateSize;
+    const size_t idx  = getSlotIndex(statePtr, numa);
     return _histBuffersStart[numa] + idx * _histSize;
   }
 
   /**
-   * @brief Tests whether a state slot lies within a given NUMA domain's slab.
-   * @param statePtr     The state slot to test.
-   * @param numaDomainId The NUMA domain whose slab is checked.
-   * @return true if the pointer falls within the domain's [start, end) slab range, false otherwise
-   *         (always false for a domain without a slab).
-   *
-   * @details The end is exclusive: slabs of different domains can be adjacent in the address space,
-   * and the end of one is then the first slot of the next.
+   * @brief Returns the owning free-queue shard for a state slot.
+   * @param statePtr Slot pointer inside a NUMA slab.
+   * @return Shard index whose free queue owns @p statePtr.
    */
-  __INLINE__ bool isStateInNumaDomain(void* const statePtr, const int numaDomainId)
+  __INLINE__ int getStateHomeShard(void* const statePtr) const
+  {
+    const int   numa    = getStateNumaDomain(statePtr);
+    const auto& dShards = _domainShards[numa];
+    if (dShards.size() == 1) return dShards[0];
+    const size_t idx = getSlotIndex(statePtr, numa);
+    const size_t k   = std::min(idx / _domainShardStep[numa], dShards.size() - 1);
+    return dShards[k];
+  }
+
+  /**
+   * @brief Tests whether a state slot lies within a given NUMA domain's slab.
+   * @param statePtr Slot pointer to test.
+   * @param numaDomainId NUMA domain index.
+   * @return True if @p statePtr falls in `[ _internalBuffersStart[numaDomainId], _internalBuffersEnd[numaDomainId] )`.
+   */
+  __INLINE__ bool isStateInNumaDomain(void* const statePtr, const int numaDomainId) const
   {
     return statePtr >= _internalBuffersStart[numaDomainId] && statePtr < _internalBuffersEnd[numaDomainId];
   }
 
   /**
    * @brief Returns a state slot to the free pool for later reuse.
-   * @param statePtr The slot being freed.
-   * @param threadId The calling thread's dense OpenMP id, used to index its cache and statistics counters.
-   * @throws A runtime error if the slot fails to push onto its owning domain's free-state queue.
-   *
-   * @details Stores the slot in this thread's free-slot cache when it has room (capped at
-   * @ref FREE_STATE_CACHE_CAPACITY). When the cache is full, it spills the slot to the shared
-   * free-state queue of the slot's owning NUMA domain (found via @ref getStateNumaDomain).
+   * @param statePtr Slot pointer previously obtained from @ref getFreeState.
+   * @param threadId Calling worker's dense OpenMP thread id.
    */
   __INLINE__ void returnFreeState(void* const statePtr, const size_t threadId)
   {
-    // Let the input-history strategy release any shared resource this slot held (the trie frees its path
-    // node, recycling into this worker's own contention-free shard). No-op for raw/none.
     _ih->releaseColdSlot(getHistoryPtr(statePtr), threadId);
 
-    // Return the slot to this thread's own free-slot cache when there is room, so the next
-    // getFreeState() on this thread can reuse it without touching the shared queue (no atomic, no
-    // NUMA scan). The cache is bounded so a worker can never hoard more than a negligible number of
-    // slots from the shared pool (FREE_STATE_CACHE_CAPACITY * threadCount total).
     auto& cache = _freeStateCache[threadId];
     if (cache.count < FREE_STATE_CACHE_CAPACITY)
     {
@@ -724,137 +734,490 @@ public:
       return;
     }
 
-    // Cache full: spill to the shared free-state queue of the slot's owning NUMA domain
-    const auto numaIdx = getStateNumaDomain(statePtr);
-
-    // Pushing the state in the corresponding queue
-    bool success = _freeStateQueues[numaIdx]->try_push(statePtr);
-
-    // Check for success
+    const int  shard   = getStateHomeShard(statePtr);
+    const bool success = _freeStateQueues[shard]->try_push(statePtr);
     if (success == false) JAFFAR_THROW_RUNTIME("Failed on pushing free state back. This must be a bug in Jaffar\n");
   }
 
   /**
-   * @brief Turns the states produced during the step (the per-thread next-state buffers) into the
-   *        next step's current-state queues, best reward first, and empties the next-state buffers.
-   * @param checkpointLevel The engine's global checkpoint level at the end of the step.
-   * @return The number of states that enter the database with a checkpoint level >= @p checkpointLevel.
-   *         They are counted here, from the entries that survived the step, because a state can be
-   *         evicted after it was produced (see @ref evictWorseNextState).
-   *
-   * @details Four phases, all but the prefix sums parallel: (1) every thread counts its own entries
-   * per owning NUMA domain; (2) per domain, exclusive prefix sums over the threads give each thread a
-   * disjoint destination range in the domain's sort buffer; (3) every thread scatters its entries into
-   * those ranges and empties its buffer (keeping its capacity); (4) each domain's entries are sorted
-   * by descending reward with a parallel sort, and then the domain's delegate thread lays the slot
-   * pointers into its current-state buffer in that order, so the first element popped is the best
-   * and the last (the first to be stolen) the worst. The cross-NUMA best and worst states are reset
-   * and then updated under @ref _workMutex from each domain's first and last entries (they stay null
-   * when no state was produced). The relative order of states with
-   * equal rewards is unspecified (it already depended on thread scheduling).
-   * @throws A runtime error if a domain received more next states than it has slots, or states for a
-   *         domain without a current-state queue (both would be bugs in Jaffar).
+   * @brief Converts an IEEE-754 float reward (already sanitized for NaN) to a 32-bit key whose ascending
+   *        unsigned integer order matches descending reward order (higher reward -> smaller key).
+   * @param f Sanitized reward float.
+   * @return 32-bit unsigned radix-sort key.
+   */
+  static __INLINE__ uint32_t floatToDescKey(const float f)
+  {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    if (bits == 0x80000000u) bits = 0u; // normalize -0.0f == +0.0f
+    const uint32_t mask = (int32_t(bits) < 0) ? 0xFFFFFFFFu : 0x80000000u;
+    const uint32_t asc  = bits ^ mask;
+    return ~asc;
+  }
+
+  /**
+   * @brief Turns the states produced during the step into the next step's sharded current-state queues,
+   *        best reward first, and empties the next-state buffers.
+   * @param checkpointLevel Current checkpoint cutoff; states at or above this level are counted.
+   * @return Number of produced states whose level is at least @p checkpointLevel.
    */
   __INLINE__ size_t advanceStep(const size_t checkpointLevel)
   {
     const size_t numaCount = (size_t)_numaCount;
+    const size_t tCount    = (size_t)_threadCount;
 
-    // (1) Per-thread, per-domain entry counts, and the count of entries at the checkpoint level
-    std::vector<size_t> threadDomainOffset((size_t)_threadCount * numaCount, 0);
-    std::vector<size_t> threadAtLevel((size_t)_threadCount, 0);
-    JAFFAR_PARALLEL
+    size_t totalN = 0;
+    for (size_t t = 0; t < tCount; t++) totalN += _nextBuffers[t].entries.size();
+
+    // Fast quiescent path when no states were produced
+    if (totalN == 0)
     {
-      const size_t threadId = jaffarCommon::parallel::getThreadId();
-      if (threadId < (size_t)_threadCount)
+      for (int d = 0; d < _numaCount; d++) _currentStatesPerNuma[d] = 0;
+      for (auto* q : _shardCurrentStateQueues)
+        if (q != nullptr) q->clear();
+      for (size_t t = 0; t < tCount; t++)
       {
-        size_t* const counts  = &threadDomainOffset[threadId * numaCount];
-        size_t        atLevel = 0;
-        for (const auto& e : _nextBuffers[threadId].entries)
-        {
-          counts[e.numaIdx]++;
-          if (e.level >= checkpointLevel) atLevel++;
-        }
-        threadAtLevel[threadId] = atLevel;
+        _nextBuffers[t].entries.clear();
+        _nextBuffers[t].isHeap = false;
       }
+      _bestState  = nullptr;
+      _worstState = nullptr;
+      return 0;
     }
+
+    std::fill(_domainCount.begin(), _domainCount.end(), 0);
+    std::fill(_domainOrDiff.begin(), _domainOrDiff.end(), 0);
     size_t statesAtCheckpointLevel = 0;
-    for (const auto c : threadAtLevel) statesAtCheckpointLevel += c;
 
-    // (2) Exclusive prefix sums per domain: thread t writes domain d's entries from threadDomainOffset[t][d]
-    std::vector<size_t> domainCount(numaCount, 0);
-    for (size_t d = 0; d < numaCount; d++)
-      for (size_t t = 0; t < (size_t)_threadCount; t++)
-      {
-        const size_t c                        = threadDomainOffset[t * numaCount + d];
-        threadDomainOffset[t * numaCount + d] = domainCount[d];
-        domainCount[d] += c;
-      }
-    for (size_t d = 0; d < numaCount; d++)
+    // Small-batch serial path: avoids OpenMP fork/barrier overhead on early steps (< 16384 states)
+    constexpr size_t PARALLEL_THRESHOLD = 16384;
+    if (totalN < PARALLEL_THRESHOLD)
     {
-      if (domainCount[d] > 0 && _numaSortBuffers[d] == nullptr)
-        JAFFAR_THROW_RUNTIME("Next states found for NUMA domain %lu, which has no state queues. This must be a bug in Jaffar\n", d);
-      if (domainCount[d] > _maxStatesPerNuma[d])
-        JAFFAR_THROW_RUNTIME("NUMA domain %lu received %lu next states for %lu slots. This must be a bug in Jaffar\n", d, domainCount[d], _maxStatesPerNuma[d]);
+      if (_singleSlabDomain >= 0)
+      {
+        const size_t d   = (size_t)_singleSlabDomain;
+        nextEntry_t* dst = _numaSortBuffers[d];
+        size_t       pos = 0;
+        for (size_t t = 0; t < tCount; t++)
+        {
+          auto& nb = _nextBuffers[t];
+          for (const auto& e : nb.entries)
+          {
+            dst[pos++] = e;
+            if (e.level >= checkpointLevel) statesAtCheckpointLevel++;
+          }
+          nb.entries.clear();
+          nb.isHeap = false;
+        }
+        _domainCount[d] = pos;
+      }
+      else
+      {
+        std::fill(_threadDomainOffset.begin(), _threadDomainOffset.end(), 0);
+        for (size_t t = 0; t < tCount; t++)
+          for (const auto& e : _nextBuffers[t].entries)
+          {
+            _threadDomainOffset[t * numaCount + e.numaIdx]++;
+            if (e.level >= checkpointLevel) statesAtCheckpointLevel++;
+          }
+        for (size_t d = 0; d < numaCount; d++)
+          for (size_t t = 0; t < tCount; t++)
+          {
+            const size_t c                        = _threadDomainOffset[t * numaCount + d];
+            _threadDomainOffset[t * numaCount + d] = _domainCount[d];
+            _domainCount[d] += c;
+          }
+        for (size_t d = 0; d < numaCount; d++)
+        {
+          if (_domainCount[d] > 0 && _numaSortBuffers[d] == nullptr)
+            JAFFAR_THROW_RUNTIME("Next states found for NUMA domain %lu, which has no state queues. This must be a bug in Jaffar\n", d);
+          if (_domainCount[d] > _maxStatesPerNuma[d])
+            JAFFAR_THROW_RUNTIME("NUMA domain %lu received %lu next states for %lu slots. This must be a bug in Jaffar\n", d, _domainCount[d], _maxStatesPerNuma[d]);
+        }
+        for (size_t t = 0; t < tCount; t++)
+        {
+          auto&         nb      = _nextBuffers[t];
+          size_t* const offsets = &_threadDomainOffset[t * numaCount];
+          for (const auto& e : nb.entries) _numaSortBuffers[e.numaIdx][offsets[e.numaIdx]++] = e;
+          nb.entries.clear();
+          nb.isHeap = false;
+        }
+      }
+
+      _bestState             = nullptr;
+      _worstState            = nullptr;
+      float bestStateReward  = 0.0f;
+      float worstStateReward = 0.0f;
+
+      for (size_t d = 0; d < numaCount; d++)
+      {
+        const size_t n           = _domainCount[d];
+        _currentStatesPerNuma[d] = n;
+        const auto& dShards      = _domainShards[d];
+        if (dShards.empty()) continue;
+
+        if (n == 0)
+        {
+          for (const int s : dShards) _shardCurrentStateQueues[s]->clear();
+          continue;
+        }
+
+        nextEntry_t* const entries = _numaSortBuffers[d];
+        if (n > 1) std::sort(entries, entries + n, isBetterEntry);
+
+        const size_t K = dShards.size();
+        if (K == 1)
+        {
+          auto* const q = _shardCurrentStateQueues[dShards[0]];
+          q->resetForParallelFill(n);
+          void** const qBuf = q->rawData();
+          for (size_t i = 0; i < n; i++) qBuf[i] = entries[i].statePtr;
+        }
+        else
+        {
+          for (size_t k = 0; k < K; k++)
+          {
+            const size_t cnt = (n > k) ? (n - 1 - k) / K + 1 : 0;
+            _shardCurrentStateQueues[dShards[k]]->resetForParallelFill(cnt);
+          }
+          for (size_t i = 0; i < n; i++) _shardCurrentStateQueues[dShards[i % K]]->rawData()[i / K] = entries[i].statePtr;
+        }
+
+        if (_bestState == nullptr || entries[0].reward > bestStateReward)
+        {
+          bestStateReward = entries[0].reward;
+          _bestState      = entries[0].statePtr;
+        }
+        if (_worstState == nullptr || entries[n - 1].reward < worstStateReward)
+        {
+          worstStateReward = entries[n - 1].reward;
+          _worstState      = entries[n - 1].statePtr;
+        }
+      }
+
+      return statesAtCheckpointLevel;
     }
 
-    // (3) Scatter every thread's entries into the per-domain sort buffers, then empty the thread buffers
-    JAFFAR_PARALLEL
+    // Parallel path for large frontiers (>= PARALLEL_THRESHOLD)
+    if (_singleSlabDomain >= 0)
     {
-      const size_t threadId = jaffarCommon::parallel::getThreadId();
-      if (threadId < (size_t)_threadCount)
+      const size_t d      = (size_t)_singleSlabDomain;
+      size_t       offset = 0;
+      for (size_t t = 0; t < tCount; t++)
       {
-        auto&         nb      = _nextBuffers[threadId];
-        size_t* const offsets = &threadDomainOffset[threadId * numaCount];
-        for (const auto& e : nb.entries) _numaSortBuffers[e.numaIdx][offsets[e.numaIdx]++] = e;
-        nb.entries.clear();
-        nb.isHeap = false;
+        _threadDomainOffset[t * numaCount + d] = offset;
+        offset += _nextBuffers[t].entries.size();
+      }
+      _domainCount[d] = offset;
+      if (offset > _maxStatesPerNuma[d])
+        JAFFAR_THROW_RUNTIME("NUMA domain %lu received %lu next states for %lu slots. This must be a bug in Jaffar\n", d, offset, _maxStatesPerNuma[d]);
+
+      // Sample reference key for byte-skipping optimization in radix sort
+      uint32_t refKey = 0;
+      for (size_t t = 0; t < tCount; t++)
+        if (!_nextBuffers[t].entries.empty())
+        {
+          refKey = floatToDescKey(_nextBuffers[t].entries[0].reward);
+          break;
+        }
+
+      std::fill(_threadAtLevel.begin(), _threadAtLevel.end(), 0);
+      std::vector<uint32_t> threadOrDiff(tCount, 0);
+      JAFFAR_PARALLEL
+      {
+        const size_t tid = jaffarCommon::parallel::getThreadId();
+        if (tid < tCount)
+        {
+          auto&              nb      = _nextBuffers[tid];
+          nextEntry_t* const dst     = _numaSortBuffers[d] + _threadDomainOffset[tid * numaCount + d];
+          const size_t       cnt     = nb.entries.size();
+          const nextEntry_t* src     = nb.entries.data();
+          size_t             atLevel = 0;
+          uint32_t           orDiff  = 0;
+          if (checkpointLevel == 0)
+          {
+            atLevel = cnt;
+            for (size_t i = 0; i < cnt; i++)
+            {
+              dst[i] = src[i];
+              orDiff |= floatToDescKey(src[i].reward) ^ refKey;
+            }
+          }
+          else
+          {
+            for (size_t i = 0; i < cnt; i++)
+            {
+              dst[i] = src[i];
+              if (src[i].level >= checkpointLevel) atLevel++;
+              orDiff |= floatToDescKey(src[i].reward) ^ refKey;
+            }
+          }
+          _threadAtLevel[tid] = atLevel;
+          threadOrDiff[tid]   = orDiff;
+          nb.entries.clear();
+          nb.isHeap = false;
+        }
+      }
+      for (size_t t = 0; t < tCount; t++)
+      {
+        statesAtCheckpointLevel += _threadAtLevel[t];
+        _domainOrDiff[d] |= threadOrDiff[t];
       }
     }
+    else
+    {
+      std::fill(_threadDomainOffset.begin(), _threadDomainOffset.end(), 0);
+      std::fill(_threadAtLevel.begin(), _threadAtLevel.end(), 0);
+      JAFFAR_PARALLEL
+      {
+        const size_t tid = jaffarCommon::parallel::getThreadId();
+        if (tid < tCount)
+        {
+          size_t* const counts  = &_threadDomainOffset[tid * numaCount];
+          size_t        atLevel = 0;
+          for (const auto& e : _nextBuffers[tid].entries)
+          {
+            counts[e.numaIdx]++;
+            if (e.level >= checkpointLevel) atLevel++;
+          }
+          _threadAtLevel[tid] = atLevel;
+        }
+      }
+      for (const auto c : _threadAtLevel) statesAtCheckpointLevel += c;
 
-    // (4a) Sort each domain's entries, best reward first (parallel sort over all threads)
-    for (size_t d = 0; d < numaCount; d++)
-      if (domainCount[d] > 1) sortEntries(_numaSortBuffers[d], _numaSortBuffers[d] + domainCount[d]);
+      for (size_t d = 0; d < numaCount; d++)
+        for (size_t t = 0; t < tCount; t++)
+        {
+          const size_t c                        = _threadDomainOffset[t * numaCount + d];
+          _threadDomainOffset[t * numaCount + d] = _domainCount[d];
+          _domainCount[d] += c;
+        }
+      for (size_t d = 0; d < numaCount; d++)
+      {
+        if (_domainCount[d] > 0 && _numaSortBuffers[d] == nullptr)
+          JAFFAR_THROW_RUNTIME("Next states found for NUMA domain %lu, which has no state queues. This must be a bug in Jaffar\n", d);
+        if (_domainCount[d] > _maxStatesPerNuma[d])
+          JAFFAR_THROW_RUNTIME("NUMA domain %lu received %lu next states for %lu slots. This must be a bug in Jaffar\n", d, _domainCount[d], _maxStatesPerNuma[d]);
+      }
 
-    // (4b) Each delegate fills its domain's current-state buffer in that order and reports best/worst.
-    // The first domain to report sets both unconditionally, so states with infinite rewards are
-    // reported too, and a step without states leaves both null (never a recycled slot).
+      std::vector<uint32_t> refKeys(numaCount, 0);
+      std::vector<bool>     hasRef(numaCount, false);
+      for (size_t t = 0; t < tCount; t++)
+        for (const auto& e : _nextBuffers[t].entries)
+          if (!hasRef[e.numaIdx])
+          {
+            refKeys[e.numaIdx] = floatToDescKey(e.reward);
+            hasRef[e.numaIdx]  = true;
+          }
+
+      std::vector<uint32_t> threadOrDiff(tCount * numaCount, 0);
+      JAFFAR_PARALLEL
+      {
+        const size_t tid = jaffarCommon::parallel::getThreadId();
+        if (tid < tCount)
+        {
+          auto&           nb      = _nextBuffers[tid];
+          size_t* const   offsets = &_threadDomainOffset[tid * numaCount];
+          uint32_t* const orDiffs = &threadOrDiff[tid * numaCount];
+          for (const auto& e : nb.entries)
+          {
+            const size_t d                      = e.numaIdx;
+            _numaSortBuffers[d][offsets[d]++]   = e;
+            orDiffs[d] |= floatToDescKey(e.reward) ^ refKeys[d];
+          }
+          nb.entries.clear();
+          nb.isHeap = false;
+        }
+      }
+      for (size_t d = 0; d < numaCount; d++)
+        for (size_t t = 0; t < tCount; t++) _domainOrDiff[d] |= threadOrDiff[t * numaCount + d];
+    }
+
     _bestState             = nullptr;
     _worstState            = nullptr;
     float bestStateReward  = 0.0f;
     float worstStateReward = 0.0f;
-    JAFFAR_PARALLEL
+
+    // Radix sort + parallel strided shard fill per NUMA domain inside one OpenMP parallel region per domain
+    for (size_t d = 0; d < numaCount; d++)
     {
-      if ((ssize_t)jaffarCommon::parallel::getThreadId() == _numaDelegateThreadId[_preferredNumaDomain])
+      const size_t n           = _domainCount[d];
+      _currentStatesPerNuma[d] = n;
+      const auto& dShards      = _domainShards[d];
+      if (dShards.empty()) continue;
+
+      if (n == 0)
       {
-        const size_t       d          = (size_t)_preferredNumaDomain;
-        auto* const        currentBuf = _numaCurrentStateQueues[d];
-        const size_t       n          = domainCount[d];
-        const nextEntry_t* entries    = _numaSortBuffers[d];
+        for (const int s : dShards) _shardCurrentStateQueues[s]->clear();
+        continue;
+      }
 
-        // Updating state count per numa
-        _currentStatesPerNuma[d] = n;
+      const uint32_t orDiff = _domainOrDiff[d];
+      nextEntry_t*   src    = _numaSortBuffers[d];
+      nextEntry_t*   dst    = _numaSortScratch[d];
 
-        // Resetting the current-state buffer for this step's fill (it was drained by the workers in
-        // the previous step; the step barrier guarantees no drain is in flight here)
-        currentBuf->clear();
-        for (size_t i = 0; i < n; i++) currentBuf->push_back_no_lock(entries[i].statePtr);
+      int passes = 0;
+      int passShifts[4];
+      for (int sh = 0; sh < 32; sh += 8)
+        if ((orDiff >> sh) & 0xFFu) passShifts[passes++] = sh;
 
-        // Updating the cross-NUMA best/worst states (shared, hence locked) once per domain
-        if (n > 0)
+      const size_t K = dShards.size();
+      for (size_t k = 0; k < K; k++)
+      {
+        const size_t cnt = (n > k) ? (n - 1 - k) / K + 1 : 0;
+        _shardCurrentStateQueues[dShards[k]]->resetForParallelFill(cnt);
+      }
+
+      const int P = std::max(1, std::min<int>(_threadCount, (int)(n / 4096)));
+
+      if (passes == 0 && P == 1)
+      {
+        if (K == 1)
         {
-          _workMutex.lock();
-          if (_bestState == nullptr || entries[0].reward > bestStateReward)
-          {
-            bestStateReward = entries[0].reward;
-            _bestState      = entries[0].statePtr;
-          }
-          if (_worstState == nullptr || entries[n - 1].reward < worstStateReward)
-          {
-            worstStateReward = entries[n - 1].reward;
-            _worstState      = entries[n - 1].statePtr;
-          }
-          _workMutex.unlock();
+          void** const qBuf = _shardCurrentStateQueues[dShards[0]]->rawData();
+          for (size_t i = 0; i < n; i++) qBuf[i] = src[i].statePtr;
         }
+        else
+        {
+          for (size_t i = 0; i < n; i++) _shardCurrentStateQueues[dShards[i % K]]->rawData()[i / K] = src[i].statePtr;
+        }
+      }
+      else
+      {
+        nextEntry_t* sortedPtr = src;
+        uint32_t     bucketTotals[256];
+
+        // Materialize shard raw pointers so the inner parallel fill touches no std::vector metadata
+        std::vector<void**> shardBufs(K);
+        for (size_t k = 0; k < K; k++) shardBufs[k] = _shardCurrentStateQueues[dShards[k]]->rawData();
+
+JAFFAR_PARALLEL
+        {
+          const int    tid         = (int)jaffarCommon::parallel::getThreadId();
+          const bool   activeSort  = tid < P;
+          const size_t chunk       = (n + (size_t)P - 1) / (size_t)P;
+          const size_t lo          = activeSort ? std::min((size_t)tid * chunk, n) : 0;
+          const size_t hi          = activeSort ? std::min(lo + chunk, n) : 0;
+          uint32_t*    myH         = activeSort ? &_radixHist[(size_t)tid * RADIX_STRIDE] : nullptr;
+          const int    histWorkers = std::min(16, (int)tCount);
+          nextEntry_t* curS        = src;
+          nextEntry_t* curD        = dst;
+
+          for (int p = 0; p < passes; p++)
+          {
+            const int shift = passShifts[p];
+            if (activeSort)
+            {
+              std::memset(myH, 0, 256 * sizeof(uint32_t));
+              for (size_t i = lo; i < hi; i++)
+              {
+                const uint32_t b = (floatToDescKey(curS[i].reward) >> shift) & 0xFFu;
+                myH[b]++;
+              }
+            }
+#pragma omp barrier
+
+            // Cache-line-aligned 16-bucket strips (16 * 4B = 64B per thread) eliminate false sharing in bucketTotals
+            if (tid < histWorkers)
+            {
+              const int bLo = (tid * 256) / histWorkers;
+              const int bHi = ((tid + 1) * 256) / histWorkers;
+              for (int b = bLo; b < bHi; b++)
+              {
+                uint32_t sum = 0;
+                for (int t = 0; t < P; t++)
+                {
+                  const uint32_t c                                 = _radixHist[(size_t)t * RADIX_STRIDE + (size_t)b];
+                  _radixHist[(size_t)t * RADIX_STRIDE + (size_t)b] = sum;
+                  sum += c;
+                }
+                bucketTotals[b] = sum;
+              }
+            }
+#pragma omp barrier
+
+            if (tid == 0)
+            {
+              uint32_t acc = 0;
+              for (int b = 0; b < 256; b++)
+              {
+                const uint32_t c = bucketTotals[b];
+                bucketTotals[b]  = acc;
+                acc += c;
+              }
+            }
+#pragma omp barrier
+
+            if (activeSort)
+            {
+              uint32_t localOff[256];
+              for (int b = 0; b < 256; b++) localOff[b] = bucketTotals[b] + myH[b];
+
+              for (size_t i = lo; i < hi; i++)
+              {
+                const nextEntry_t e = curS[i];
+                const uint32_t    b = (floatToDescKey(e.reward) >> shift) & 0xFFu;
+                curD[localOff[b]++] = e;
+              }
+            }
+#pragma omp barrier
+            std::swap(curS, curD);
+          }
+
+          if (tid == 0) sortedPtr = curS;
+
+          // Parallel strided fill into domain d's LLC shards using curS, aligned to 8-slot (64B) row strips
+          if (K == 1)
+          {
+            const int pFill = std::max(1, std::min<int>((int)tCount, (int)(n / 4096)));
+            if (tid < pFill)
+            {
+              const size_t rawChunk = ((n + (size_t)pFill - 1) / (size_t)pFill + 7) & ~size_t(7);
+              const size_t fLo      = std::min((size_t)tid * rawChunk, n);
+              const size_t fHi      = std::min(fLo + rawChunk, n);
+              void** const qBuf     = shardBufs[0];
+              for (size_t i = fLo; i < fHi; i++) qBuf[i] = curS[i].statePtr;
+            }
+          }
+          else
+          {
+            const size_t totalRows = (n + K - 1) / K;
+            const int    pFill     = std::max(1, std::min<int>((int)tCount, (int)(totalRows / 256)));
+            if (tid < pFill)
+            {
+              const size_t rowChunk = ((totalRows + (size_t)pFill - 1) / (size_t)pFill + 7) & ~size_t(7);
+              const size_t rLo      = std::min((size_t)tid * rowChunk, totalRows);
+              const size_t rHi      = std::min(rLo + rowChunk, totalRows);
+              if (rLo < rHi)
+              {
+                const size_t fullEnd = (rHi * K <= n) ? rHi : (rHi - 1);
+                for (size_t r = rLo; r < fullEnd; r++)
+                {
+                  const size_t base = r * K;
+                  for (size_t k = 0; k < K; k++) shardBufs[k][r] = curS[base + k].statePtr;
+                }
+                if (fullEnd < rHi)
+                {
+                  const size_t base = fullEnd * K;
+                  for (size_t k = 0; base + k < n; k++) shardBufs[k][fullEnd] = curS[base + k].statePtr;
+                }
+              }
+            }
+          }
+        }
+        src = sortedPtr;
+      }
+
+      const nextEntry_t* entries = src;
+      if (_bestState == nullptr || entries[0].reward > bestStateReward)
+      {
+        bestStateReward = entries[0].reward;
+        _bestState      = entries[0].statePtr;
+      }
+      if (_worstState == nullptr || entries[n - 1].reward < worstStateReward)
+      {
+        worstStateReward = entries[n - 1].reward;
+        _worstState      = entries[n - 1].statePtr;
       }
     }
 
@@ -862,33 +1225,25 @@ public:
   }
 
   /**
-   * @brief Pops a single base state from the current-state database, preferring NUMA-local domains.
-   * @return A pointer to a base state, or nullptr if every domain's current-state queue is drained.
-   *
-   * @details Scans NUMA domains in the calling thread's preference order (skipping unallocated null
-   * queues) and pops from the front of the first non-empty current-state queue. Updates the calling
-   * thread's NUMA-distance and locality statistics on success.
+   * @brief Pops a single base state from the current-state database, preferring shard-local and NUMA-local queues.
+   * @return Pointer to the next state to expand, or nullptr if every sharded current-state queue is empty.
    */
   __INLINE__ void* popState()
   {
-    auto& sc = _statCounters[jaffarCommon::parallel::getThreadId()];
+    const size_t threadId = jaffarCommon::parallel::getThreadId();
+    auto&        sc       = _statCounters[threadId];
+    const auto&  pref     = _shardPreferenceMatrix[_myQueueShard[threadId]];
+    const int    prefNuma = _preferredNumaDomain;
 
-    // Pointer to return
     void* statePtr;
-
-    // Trying to next state
-    for (size_t i = 0; i < (size_t)_numaCount; i++)
+    for (const size_t s : pref)
     {
-      const auto numaIdx = _numaPreferenceMatrix[_preferredNumaDomain][i];
-      // Skip NUMA domains with no worker thread: their queues are never allocated (see initialize()).
-      if (_numaCurrentStateQueues[numaIdx] == nullptr) continue;
-      bool success = _numaCurrentStateQueues[numaIdx]->pop_front_get(statePtr);
-
-      // If successful, return the pointer immediately
-      if (success == true)
+      if (_shardCurrentStateQueues[s] == nullptr) continue;
+      if (_shardCurrentStateQueues[s]->pop_front_get(statePtr))
       {
-        sc.distanceAccumulator += _numaDistanceMatrix[_preferredNumaDomain][numaIdx];
-        if (numaIdx == (size_t)_preferredNumaDomain)
+        const int numaIdx = _shardToNuma[s];
+        sc.distanceAccumulator += _numaDistanceMatrix[prefNuma][numaIdx];
+        if (numaIdx == prefNuma)
           sc.localDatabaseState++;
         else
           sc.nonLocalDatabaseState++;
@@ -896,41 +1251,32 @@ public:
       }
     }
 
-    // If no success at all, just return a nullptr
     sc.databaseStateNotFound++;
     return nullptr;
   }
 
   /**
-   * @brief Pops a batch of base states from the current-state database, preferring NUMA-local domains.
-   * @param elements Output buffer the popped state pointers are written into.
-   * @param maxCount Maximum number of states to retrieve.
-   * @param threadId The calling thread's dense OpenMP id, used to index its statistics counters.
-   * @return The number of states actually retrieved (0 if every domain's current-state queue is drained).
-   *
-   * @details Batched counterpart of @ref popState that scans NUMA domains in the calling thread's
-   * preference order (skipping unallocated null queues) and takes the whole batch from the first
-   * non-empty current-state queue with a single lock-free claim. Accumulates NUMA-distance and
-   * locality statistics once per batch.
+   * @brief Pops a batch of base states from the current-state database, preferring shard-local and NUMA-local queues.
+   * @param elements Output array receiving up to @p maxCount popped state pointers.
+   * @param maxCount Maximum number of state pointers to claim in one batch.
+   * @param threadId Calling worker's dense OpenMP thread id.
+   * @return Number of state pointers retrieved (0 when all current queues are drained).
    */
   __INLINE__ size_t popStates(void** elements, const size_t maxCount, const size_t threadId)
   {
-    auto& sc = _statCounters[threadId];
+    auto&       sc       = _statCounters[threadId];
+    const auto& pref     = _shardPreferenceMatrix[_myQueueShard[threadId]];
+    const int   prefNuma = _preferredNumaDomain;
 
-    // Trying the NUMA domains in preference order; take the whole batch from the first non-empty one
-    for (size_t i = 0; i < (size_t)_numaCount; i++)
+    for (const size_t s : pref)
     {
-      const auto numaIdx = _numaPreferenceMatrix[_preferredNumaDomain][i];
-      // Skip NUMA domains with no worker thread: their queues are never allocated (see initialize()).
-      if (_numaCurrentStateQueues[numaIdx] == nullptr) continue;
-
-      const size_t count = _numaCurrentStateQueues[numaIdx]->pop_front_get_batch(elements, maxCount);
-
-      // If we got anything, account for it once for the whole batch and return
+      if (_shardCurrentStateQueues[s] == nullptr) continue;
+      const size_t count = _shardCurrentStateQueues[s]->pop_front_get_batch(elements, maxCount);
       if (count > 0)
       {
-        sc.distanceAccumulator += _numaDistanceMatrix[_preferredNumaDomain][numaIdx] * count;
-        if (numaIdx == (size_t)_preferredNumaDomain)
+        const int numaIdx = _shardToNuma[s];
+        sc.distanceAccumulator += _numaDistanceMatrix[prefNuma][numaIdx] * count;
+        if (numaIdx == prefNuma)
           sc.localDatabaseState += count;
         else
           sc.nonLocalDatabaseState += count;
@@ -938,26 +1284,19 @@ public:
       }
     }
 
-    // If no success at all, the databases are drained for this step
     sc.databaseStateNotFound++;
     return 0;
   }
 
   /**
    * @brief Returns the total number of states currently held in the current-state database.
-   * @return The sum of the sizes of all allocated per-NUMA current-state queues.
-   *
-   * @details Skips unallocated (null) per-domain queues so the count is safe when threads do not
-   * cover every NUMA domain.
+   * @return Sum of remaining elements across all allocated shard current-state queues.
    */
   __INLINE__ size_t getStateCount() const
   {
     size_t stateCount = 0;
-    // Per-NUMA current-state queues are only allocated for domains that have a delegate thread.
-    // Skip any unallocated (null) queue so this (informational) count can't dereference a null
-    // pointer when threads don't cover every NUMA domain.
-    for (int i = 0; i < _numaCount; i++)
-      if (_numaCurrentStateQueues[i] != nullptr) stateCount += _numaCurrentStateQueues[i]->wasSize();
+    for (const auto* q : _shardCurrentStateQueues)
+      if (q != nullptr) stateCount += q->wasSize();
     return stateCount;
   }
 
@@ -982,14 +1321,23 @@ private:
 
   Runner* const _runner; ///< The runner used to serialize states into and deserialize states out of the database.
 
-  /// @brief Size occupied by each stored state, including alignment padding.
+  /// @brief Size occupied by each stored hot state, including alignment padding.
   size_t _stateSize;
 
-  /// @brief Raw (unpadded) serialized size of a single state.
+  /// @brief Raw (unpadded) serialized size of a single hot state.
   size_t _stateSizeRaw;
 
   /// @brief Number of padding bytes added to the raw size to reach @ref _stateSize.
   size_t _stateSizePadding;
+
+  /// @brief 64-bit magic reciprocal multiplier for fast division by @ref _stateSize in @ref getSlotIndex.
+  uint64_t _stateSizeInvMult = 0;
+
+  /// @brief Right-shift amount paired with @ref _stateSizeInvMult for exact slot-index recovery.
+  uint8_t _stateSizeInvShift = 0;
+
+  /// @brief User-provided maximum megabytes to use for the entire state database.
+  size_t _maxSizeMb;
 
   /// @brief Total maximum size (bytes) the state database may grow to across all NUMA domains.
   size_t _maxSize;
@@ -1019,38 +1367,20 @@ private:
   };
   std::vector<statCounters_t> _statCounters; ///< Per-thread (OpenMP-thread-indexed) statistics counters.
 
-  /**
-   * @brief Capacity of each worker's thread-local free-slot cache ("magazine").
-   *
-   * @details Kept small so the total number of slots parked in caches (this * threadCount) stays a
-   * negligible fraction of the state database.
-   */
+  /// @brief Capacity of each worker's thread-local free-slot cache ("magazine").
   static constexpr size_t FREE_STATE_CACHE_CAPACITY = 32;
 
-  /**
-   * @brief Number of unexpanded current states a worker steals at once when no slot is free.
-   *
-   * @details One claim on the current-state queue per batch instead of per slot: with many threads per
-   * NUMA domain the per-slot claim serialized the full-database phase (measured 3.1x throughput with a
-   * near-free emulator, ~1% at 10 us per state). Must not exceed @ref FREE_STATE_CACHE_CAPACITY.
-   */
-  static constexpr size_t STEAL_BATCH_SIZE = 8;
+  /// @brief Number of unexpanded current states claimed at once from the back of a shard queue when free queues are empty.
+  static constexpr size_t STEAL_BATCH_SIZE = 16;
   static_assert(STEAL_BATCH_SIZE <= FREE_STATE_CACHE_CAPACITY, "Stolen slots must fit the (empty) free-slot cache");
 
-  /**
-   * @brief Per-thread (OpenMP-thread-indexed) cache of free state slots fronting the shared free-state queues.
-   *
-   * @details Cache-line aligned so adjacent threads' caches never share a line (no false sharing).
-   */
+  /// @brief Per-thread (OpenMP-thread-indexed) cache of free state slots fronting the shared free-state queues.
   struct alignas(64) freeStateCache_t
   {
     size_t count = 0;                        ///< Number of slots currently held in @ref slots.
-    void*  slots[FREE_STATE_CACHE_CAPACITY]; ///< Cached free-slot pointers (used as a LIFO stack).
+    void*  slots[FREE_STATE_CACHE_CAPACITY]; ///< Cached free-slot pointers (LIFO stack).
   };
   std::vector<freeStateCache_t> _freeStateCache; ///< Per-thread free-slot caches, indexed by OpenMP thread id.
-
-  /// @brief User-provided maximum megabytes to use for the entire state database.
-  size_t _maxSizeMb;
 
   /// @brief Maximum size (bytes) of the state database in each NUMA domain.
   std::vector<size_t> _maxSizePerNuma;
@@ -1061,18 +1391,44 @@ private:
   /// @brief Number of current states held in each NUMA domain (updated each advanceStep()).
   std::vector<size_t> _currentStatesPerNuma;
 
-  /// @brief Mutex guarding the cross-NUMA best/worst-state updates in advanceStep().
+  /// @brief Mutex retained for cross-domain synchronization when needed.
   std::mutex _workMutex;
 
-  /// @brief Per-NUMA-domain current-state queues drained by the workers during a step (null for non-delegate domains).
-  std::vector<jaffarCommon::concurrent::DrainBuffer<void*>*> _numaCurrentStateQueues;
+  /// @brief Total number of queue shards (one per LLC domain when available, else one per active NUMA domain).
+  int _shardCount = 0;
 
-  /// @brief One state produced during the current step: its ordering reward, owning NUMA domain,
-  /// checkpoint level and slot (16 bytes).
+  /// @brief Queue shard assigned to each OpenMP worker thread.
+  std::vector<int> _myQueueShard;
+
+  /// @brief Owning NUMA domain index for each queue shard.
+  std::vector<int> _shardToNuma;
+
+  /// @brief First OpenMP thread id owning each shard (allocates the shard's queues on its local node/LLC).
+  std::vector<ssize_t> _shardDelegateThreadId;
+
+  /// @brief Ordered list of queue shard indices belonging to each NUMA domain.
+  std::vector<std::vector<int>> _domainShards;
+
+  /// @brief Contiguous slot-index stride owned by each shard within its NUMA domain's slab.
+  std::vector<size_t> _domainShardStep;
+
+  /// @brief Inclusive start slot index in its NUMA domain owned by each shard.
+  std::vector<size_t> _shardStartSlot;
+
+  /// @brief Exclusive end slot index in its NUMA domain owned by each shard.
+  std::vector<size_t> _shardEndSlot;
+
+  /// @brief Ordered list of shards each shard probes when popping current states or acquiring free slots.
+  std::vector<std::vector<size_t>> _shardPreferenceMatrix;
+
+  /// @brief Per-shard current-state DrainBuffers drained concurrently by workers during each step.
+  std::vector<jaffarCommon::concurrent::DrainBuffer<void*>*> _shardCurrentStateQueues;
+
+  /// @brief One state produced during the current step: its ordering reward, owning NUMA domain, checkpoint level and slot (16 bytes).
   struct nextEntry_t
   {
     float    reward;   ///< Ordering reward (NaN stored as -infinity, see @ref sanitizeReward).
-    uint16_t numaIdx;  ///< NUMA domain owning the slot (decides which current-state queue receives it).
+    uint16_t numaIdx;  ///< NUMA domain owning the slot.
     uint16_t level;    ///< The state's checkpoint level (saturated at 65535), counted by @ref advanceStep.
     void*    statePtr; ///< The state slot.
   };
@@ -1085,61 +1441,64 @@ private:
     bool                     isHeap = false; ///< Whether @ref entries was heapified by @ref evictWorseNextState this step.
   };
 
-  /// @brief Per-thread (OpenMP-thread-indexed) next-state buffers, merged and sorted by @ref advanceStep.
+  /// @brief Per-thread (OpenMP-thread-indexed) next-state buffers, gathered and sorted by @ref advanceStep.
   std::vector<nextBuffer_t> _nextBuffers;
 
-  /// @brief Per-NUMA-domain scratch arrays (one entry per slot) where @ref advanceStep gathers and sorts
-  /// the domain's next states. Null for domains without a delegate thread.
+  /// @brief Per-NUMA-domain primary buffers (one entry per slot) where @ref advanceStep gathers and radix-sorts next states.
   std::vector<nextEntry_t*> _numaSortBuffers;
 
-  /// @brief Strict weak order "a is better than b" (higher reward first); also the heap comparator,
-  /// which makes the heap's front the worst entry.
+  /// @brief Per-NUMA-domain scratch buffers paired with @ref _numaSortBuffers for ping-pong radix-sort passes.
+  std::vector<nextEntry_t*> _numaSortScratch;
+
+  /// @brief Per-thread bin stride (256 radix buckets + 64B cache-line pad) inside @ref _radixHist.
+  static constexpr size_t RADIX_STRIDE = 256 + 16;
+
+  /// @brief Flattened `[threadId][numaDomain]` scatter offsets reused across @ref advanceStep calls.
+  std::vector<size_t> _threadDomainOffset;
+
+  /// @brief Per-thread counts of produced states at or above the active checkpoint level.
+  std::vector<size_t> _threadAtLevel;
+
+  /// @brief Per-NUMA-domain produced-state totals for the current step.
+  std::vector<size_t> _domainCount;
+
+  /// @brief Bitwise XOR mask across all produced keys in each NUMA domain, used to skip constant radix bytes.
+  std::vector<uint32_t> _domainOrDiff;
+
+  /// @brief Flattened per-thread 256-bucket radix-sort histogram table of stride @ref RADIX_STRIDE.
+  std::vector<uint32_t> _radixHist;
+
+  /// @brief Strict weak order "a is better than b" (higher reward first); also the heap comparator making front() the worst entry.
   static __INLINE__ bool isBetterEntry(const nextEntry_t& a, const nextEntry_t& b) { return a.reward > b.reward; }
 
-  /// @brief Maps NaN to -infinity so rewards always form a strict weak order (a NaN would break the sort).
+  /// @brief Maps NaN to -infinity so rewards always form a strict weak order.
   static __INLINE__ float sanitizeReward(const float reward) { return std::isnan(reward) ? -std::numeric_limits<float>::infinity() : reward; }
 
-  /// @brief Sorts [first, last) best reward first: libstdc++'s OpenMP parallel sort when available.
-  static __INLINE__ void sortEntries(nextEntry_t* const first, nextEntry_t* const last)
-  {
-#if defined(__GLIBCXX__) && defined(_OPENMP)
-    __gnu_parallel::sort(first, last, isBetterEntry);
-#else
-    std::sort(first, last, isBetterEntry);
-#endif
-  }
-
-  /// @brief Per-NUMA-domain queues holding pointers to all currently free state slots.
+  /// @brief Per-shard queues holding pointers to all currently free state slots.
   std::vector<std::unique_ptr<jaffarCommon::concurrent::atomicQueue_t<void*>>> _freeStateQueues;
 
-  /// @brief Start pointer of each NUMA domain's contiguous state slab.
+  /// @brief Start pointer of each NUMA domain's contiguous hot-state slab.
   std::vector<uint8_t*> _internalBuffersStart;
 
-  /// @brief End pointer of each NUMA domain's contiguous state slab.
+  /// @brief End pointer of each NUMA domain's contiguous hot-state slab.
   std::vector<uint8_t*> _internalBuffersEnd;
 
   /// @brief The only NUMA domain holding slots, or -1 if several do.
   int _singleSlabDomain = -1;
 
-  /// @brief Number of bytes allocated for the state slab in each NUMA domain.
+  /// @brief Number of bytes allocated for the hot-state slab in each NUMA domain.
   std::vector<size_t> _allocableBytesPerNuma;
 
-  /// @brief Unpadded size of one state's cold "path" data (bit-packed input history + step counter).
-  /// Stored in a parallel slab (@ref _histBuffersStart) rather than in the hot state slot, so the data
-  /// the search hashes/advances every step stays dense. Written once at state creation, read once when
-  /// a solution is reconstructed.
+  /// @brief Unpadded size of one state's cold input-history slot in @ref _histBuffersStart.
   size_t _histSize = 0;
 
-  /// @brief Start pointer of each NUMA domain's parallel history (cold) slab. Indexed identically to the
-  /// state slab: the history for the hot slot at index i lives at _histBuffersStart[numa] + i*_histSize.
+  /// @brief Start pointer of each NUMA domain's parallel cold-history slab.
   std::vector<uint8_t*> _histBuffersStart;
 
-  /// @brief The reference runner's input-history strategy, used for the per-slot manager operations
-  /// (initColdSlot / releaseColdSlot / captureColdToFull). Polymorphic: no-ops for raw/none, GC for trie.
+  /// @brief The reference runner's input-history strategy, used for per-slot cold initialization and capture.
   InputHistory* _ih = nullptr;
 
-  /// @brief Full self-contained serialized state size ([hot]+[full bit-packed history]) for standalone
-  /// snapshot buffers. May exceed _stateSizeRaw + _histSize in trie mode (cold slot stores only a node id).
+  /// @brief Full self-contained serialized state size (`[hot][full bit-packed history]`) for standalone snapshot buffers.
   size_t _fullStateSizeBytes = 0;
 };
 

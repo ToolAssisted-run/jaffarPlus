@@ -15,6 +15,12 @@
 <p align="center">
 	<a href="https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml"><img src="https://github.com/ToolAssisted-run/jaffarPlus/actions/workflows/make.yml/badge.svg" alt="Build and Run Tests"></a>
 	<a href="https://codecov.io/gh/SergioMartin86/jaffarPlus"><img src="https://codecov.io/gh/SergioMartin86/jaffarPlus/graph/badge.svg?token=B9KMR864ZP" alt="codecov"></a>
+	<a href="https://discord.gg/VsKDT9XB6u"><img src="https://img.shields.io/discord/1537060793894314097?logo=discord&logoColor=white&label=discord&color=5865F2" alt="toolAssisted.run on Discord"></a>
+</p>
+
+<p align="center">
+	<a href="https://github.com/ToolAssisted-run/jaffarPlus"><img src="docs/star.svg" alt="Enjoying JaffarPlus? Give it a star on GitHub" height="28" align="middle"></a>
+	<a href="https://github.com/ToolAssisted-run/jaffarPlus"><img src="https://img.shields.io/github/stars/ToolAssisted-run/jaffarPlus?style=for-the-badge&logo=github&label=stars&labelColor=2DB3A6&color=8A63E8" alt="GitHub stars" height="28" align="middle"></a>
 </p>
 
 Given an emulation core, a set of allowed inputs, and a reward function, JaffarPlus runs a parallel,
@@ -151,7 +157,6 @@ Author
 
 - Thanks to:
   + This work is based on [Jaffar](https://github.com/SergioMartin86/jaffar), a solver for the original Prince of Persia (DOS).
-  + TASVideos' staff (judges, encoders, admins, etc)
   + The Bizhawk development team (YoshiRulz, feos, Morilli, CasualPokePlayer, NattTheBear, Alyosha, feos, zeromus, and many others)
   + Dávid Nagy and all SDLPoP developers
   + Gregory Montoir and Fabien Sanglard (authors of Fabother World)
